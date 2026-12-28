@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import {
   IconBolt,
+  IconBook2,
   IconBox,
   IconCopy,
   IconCpu,
@@ -24,6 +25,7 @@ import { GenerationHistoryView } from '@/features/history/GenerationHistoryView'
 import { ModelCenterView } from '@/features/models/ModelCenterView'
 import { SettingsView } from '@/features/settings/SettingsView'
 import { AboutView } from '@/features/about/AboutView'
+import { LegacyDesktopButton, TutorialsModal } from '@/features/kit/KitUi'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { resolveGpuDisplayState } from '@/shared/lib/gpuStatus'
 import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
@@ -60,6 +62,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
 
   const [createOpen, setCreateOpen] = useState(false)
   const [createTpl, setCreateTpl] = useState<string | undefined>(undefined)
+  const [tutorialsOpen, setTutorialsOpen] = useState(false)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -206,6 +209,24 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
                 )
               })}
             </nav>
+
+            {/* 整合包增强入口：教程与旧版配音/MV 工具箱 */}
+            <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-3">
+              <button
+                type="button"
+                onClick={() => setTutorialsOpen(true)}
+                className="flex h-10 w-full items-center gap-3 rounded-xl px-3.5 text-[14px] font-medium text-muted-foreground transition-colors hover:bg-[var(--studio-surface-2)]/60 hover:text-foreground cursor-pointer"
+              >
+                <IconBook2 className="size-4.5 opacity-80" />
+                使用教程
+                <span className="ml-auto rounded-full bg-[var(--studio-surface-3)] px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                  飞书 + B站
+                </span>
+              </button>
+              <div className="px-1.5">
+                <LegacyDesktopButton compact />
+              </div>
+            </div>
           </div>
 
           {/* 底部本机算力卡片 */}
@@ -297,6 +318,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         onOpenChange={setCreateOpen}
         initialTemplate={createTpl}
       />
+      <TutorialsModal open={tutorialsOpen} onOpenChange={setTutorialsOpen} />
     </div>
   )
 }

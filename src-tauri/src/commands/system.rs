@@ -200,12 +200,14 @@ pub async fn mcp_regenerate_token(state: &AppState) -> AppResult<McpStatus> {
 }
 
 pub async fn engine_start(state: &AppState) -> AppResult<EngineStatus> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     state.supervisor.ensure_started(&cfg).await?;
     Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)
 }
 
 pub async fn engine_restart(state: &AppState) -> AppResult<EngineStatus> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     state.supervisor.restart(&cfg).await?;
     Ok(state.supervisor.status_with_controller(&state.render_ctrl).await)

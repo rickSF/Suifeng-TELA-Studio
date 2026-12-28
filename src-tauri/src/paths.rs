@@ -190,6 +190,14 @@ impl AppPaths {
             (false, dev_root)
         };
 
+        // 兼容旧版「随风Tela整合包」布局：引擎在 <root>\bin，ffmpeg 在 <root>\ffmpeg，模型在 <root>\models。
+        // 旧用户升级时只需覆盖整合包本体文件，无需迁移或重复下载任何模型。
+        let legacy_bundle_layout = root_dir
+            .join("bin")
+            .join(TELA_BIN_NAME)
+            .exists()
+            && root_dir.join("bin").join("tela-engine.exe").exists();
+
         let portable_tela_runtime = root_dir.join("runtime").join("tela");
         let (tela_runtime_dir, tela_bin) = if portable_tela_runtime
             .join("bin")
@@ -200,6 +208,8 @@ impl AppPaths {
                 portable_tela_runtime.clone(),
                 portable_tela_runtime.join("bin").join(TELA_BIN_NAME),
             )
+        } else if legacy_bundle_layout {
+            (root_dir.clone(), root_dir.join("bin").join(TELA_BIN_NAME))
         } else if let Some(dev_tela) = find_dev_tela_runtime() {
             (dev_tela.clone(), dev_tela.join("bin").join(TELA_BIN_NAME))
         } else {
@@ -227,9 +237,14 @@ impl AppPaths {
         let projects_dir = root_dir.join("projects");
         let outputs_dir = root_dir.join("outputs");
         let data_dir = root_dir.join("data");
-        let cache_dir = data_dir.join("cache");
-        let spill_dir = data_dir.join("spill");
-        let live_preview_dir = data_dir.join("live_preview");
+        // 旧整合包布局优先复用 <root>\cache（含 spill/live_preview），与旧版清理脚本和用户已有缓存一致
+        let cache_dir = if legacy_bundle_layout {
+            root_dir.join("cache")
+        } else {
+            data_dir.join("cache")
+        };
+        let spill_dir = cache_dir.join("spill");
+        let live_preview_dir = cache_dir.join("live_preview");
         let logs_dir = data_dir.join("logs");
         let config_path = data_dir.join("config.json");
 
@@ -517,6 +532,14 @@ fn find_dev_tela_runtime() -> Option<PathBuf> {
 }
 
 fn resolve_ffmpeg_binaries(root_dir: &Path) -> (PathBuf, PathBuf) {
+    // 旧版整合包布局：<root>\ffmpeg\ffmpeg.exe（与 TelaDesktop/引擎共用，避免重复）
+    let legacy_ff_dir = root_dir.join("ffmpeg");
+    let legacy_ff = legacy_ff_dir.join(FFMPEG_BIN_NAME);
+    let legacy_fp = legacy_ff_dir.join(FFPROBE_BIN_NAME);
+    if legacy_ff.exists() && legacy_fp.exists() {
+        return (legacy_ff, legacy_fp);
+    }
+
     let portable_dir = root_dir.join("runtime").join("ffmpeg");
     let p_ff = portable_dir.join(FFMPEG_BIN_NAME);
     let p_fp = portable_dir.join(FFPROBE_BIN_NAME);

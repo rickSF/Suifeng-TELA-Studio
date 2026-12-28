@@ -66,6 +66,7 @@ pub async fn quick_run_video(
     state: &AppState,
     request: QuickVideoRequest,
 ) -> AppResult<QuickOutputItem> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     quick_lab::run_quick_video(
         &state.events,
@@ -83,6 +84,7 @@ pub async fn quick_run_image(
     state: &AppState,
     request: QuickImageRequest,
 ) -> AppResult<QuickOutputItem> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     quick_lab::run_quick_image(
         &state.events,
@@ -103,6 +105,7 @@ pub async fn quick_upscale_video(
     denoise: Option<f64>,
     options: Option<quick_lab::QuickUpscaleOptions>,
 ) -> AppResult<QuickOutputItem> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     let mut opts = options.unwrap_or_default();
     if opts.prompt.is_none() {

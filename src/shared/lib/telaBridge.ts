@@ -38,6 +38,41 @@ import type {
   WorkshopImageResponse
 } from '@/shared/types/director'
 
+export interface KitTutorial {
+  id: string
+  title: string
+  desc: string
+  url: string
+  tag: string
+}
+
+export interface KitStatus {
+  rootDir: string
+  quarkUrl: string
+  tutorials: KitTutorial[]
+  legacyDesktopReady: boolean
+  legacyDesktopPath: string | null
+  llamaReady: boolean
+  llamaServerPath: string | null
+  llmModelPath: string | null
+  llmMmprojPath: string | null
+  llmModelName: string | null
+  llmDir: string
+}
+
+export interface PromptOptimizeRequest {
+  prompt: string
+  action?: 'expand' | 'polish' | 'translate'
+  language?: 'en' | 'zh'
+  kind?: 'video' | 'image' | 'ideogram'
+}
+
+export interface PromptOptimizeResponse {
+  text: string
+  model: string
+  elapsedMs: number
+}
+
 let mediaBaseUrl = ''
 let mediaToken = ''
 
@@ -191,7 +226,8 @@ const LONG_RUNNING_WEB_CMDS = new Set([
   'quick_upscale_video',
   'download_model_pack',
   'download_model_file',
-  'detect_video_scenes'
+  'detect_video_scenes',
+  'optimize_prompt'
 ])
 
 interface WebTaskStatusPayload {
@@ -776,5 +812,16 @@ export const telaApi = {
     rpcInvoke<boolean>('delete_generation_record', { recordId, deleteFile }),
   deleteGenerationRecords: (recordIds: string[], deleteFile = false) =>
     rpcInvoke<number>('delete_generation_records', { recordIds, deleteFile }),
-  clearFailedGenerationRecords: () => rpcInvoke<number>('clear_failed_generation_records')
+  clearFailedGenerationRecords: () => rpcInvoke<number>('clear_failed_generation_records'),
+
+  // 整合包增强层（教程 / 旧版配音工具箱 / 本地提示词 AI 优化）
+  getKitStatus: () => rpcInvoke<KitStatus>('get_kit_status'),
+  launchLegacyDesktop: () => rpcInvoke<void>('launch_legacy_desktop'),
+  optimizePrompt: (request: PromptOptimizeRequest) =>
+    rpcInvoke<PromptOptimizeResponse>('optimize_prompt', {
+      prompt: request.prompt,
+      action: request.action ?? 'expand',
+      language: request.language ?? 'en',
+      kind: request.kind ?? 'video'
+    })
 }

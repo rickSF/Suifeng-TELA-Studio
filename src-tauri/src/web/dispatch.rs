@@ -304,6 +304,19 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
         "delete_model_file" => invoke_void!(state, args, ops::delete_model_file, { dest_rel: String }),
         "get_models_storage_summary" => to_val(ops::get_models_storage_summary(state).await?),
 
+        // 整合包增强层：教程/旧版工具箱/本地提示词优化
+        "get_kit_status" => to_val(ops::get_kit_status(state).await?),
+        "launch_legacy_desktop" => {
+            ops::launch_legacy_desktop(state).await?;
+            Ok(Value::Null)
+        }
+        "optimize_prompt" => invoke_ret!(state, args, ops::optimize_prompt, {
+            prompt: String,
+            #[serde(default)] action: Option<String>,
+            #[serde(default)] language: Option<String>,
+            #[serde(default)] kind: Option<String>,
+        }),
+
         // 快速创作与统一生成历史
         "list_quick_outputs" => to_val(ops::list_quick_outputs(state).await?),
         "delete_quick_output" => invoke_void!(state, args, ops::delete_quick_output, { item_id: String }),

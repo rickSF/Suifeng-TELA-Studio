@@ -3,6 +3,7 @@
 use tauri::State;
 
 use crate::commands::{
+    kit::{KitStatus, PromptOptimizeResponse},
     ops, AppState, BootstrapInfo, CleanupCachesResult, HistoryAssetItem, ImportedMediaResponse,
     LicenseBundle, ProbedAudioInfo, ServerDirListing, StorageDiagnostics,
 };
@@ -474,4 +475,25 @@ pub async fn promote_quick_to_project(
     item_id: String,
 ) -> AppResult<DirectorProject> {
     ops::promote_quick_to_project(&state, item_id).await
+}
+
+#[tauri::command]
+pub async fn get_kit_status(state: State<'_, AppState>) -> AppResult<KitStatus> {
+    ops::get_kit_status(&state).await
+}
+
+#[tauri::command]
+pub async fn launch_legacy_desktop(state: State<'_, AppState>) -> AppResult<()> {
+    ops::launch_legacy_desktop(&state).await
+}
+
+#[tauri::command]
+pub async fn optimize_prompt(
+    state: State<'_, AppState>,
+    prompt: String,
+    action: Option<String>,
+    language: Option<String>,
+    kind: Option<String>,
+) -> AppResult<PromptOptimizeResponse> {
+    ops::optimize_prompt(&state, prompt, action, language, kind).await
 }

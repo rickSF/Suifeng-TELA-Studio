@@ -44,6 +44,7 @@ import {
   GenerationDetailModal,
   quickItemToFallbackRecord
 } from '@/features/history/GenerationDetailModal'
+import { PromptOptimizeButton } from '@/features/kit/KitUi'
 import {
   MentionPromptEditor,
   openMediaLightbox,
@@ -1808,7 +1809,10 @@ export const QuickCreateView: React.FC = () => {
           {tab === 'video' && (
             <>
               <div className="flex flex-col gap-2">
-                <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
+                  <PromptOptimizeButton value={vidPrompt} onChange={setVidPrompt} kind="video" />
+                </div>
                 {vidRefMode === 'omni' ? (
                   <MentionPromptEditor
                     ref={quickMentionRef}
@@ -2459,9 +2463,16 @@ export const QuickCreateView: React.FC = () => {
               )}
 
               <div className="flex flex-col gap-2">
-                <label className="text-sm font-semibold text-foreground">
-                  {imgMode === 'edit' ? '修改描述' : '画面描述'}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-sm font-semibold text-foreground">
+                    {imgMode === 'edit' ? '修改描述' : '画面描述'}
+                  </label>
+                  <PromptOptimizeButton
+                    value={imgPrompt}
+                    onChange={setImgPrompt}
+                    kind={effectiveImgIsIdeogram ? 'ideogram' : 'image'}
+                  />
+                </div>
                 <Textarea
                   resizable
                   defaultHeight={132}

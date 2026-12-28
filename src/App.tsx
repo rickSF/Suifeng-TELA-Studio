@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { MediaLightbox } from '@pixlab-studio/studio'
 import { StudioTitlebar } from '@/components/studio/StudioTitlebar'
 import { HomeShell } from '@/features/home/HomeShell'
+import { MissingModelsBanner } from '@/features/kit/KitUi'
 import { DirectorStudioView } from '@/features/director/DirectorStudioView'
 import { OnboardingModal } from '@/features/onboarding/OnboardingModal'
 import { useTheme } from '@/hooks/useTheme'
@@ -191,6 +192,7 @@ export const App: React.FC = () => {
           <HomeShell theme={theme} onSetTheme={setTheme} onToggleTheme={toggleTheme} />
         )}
 
+        <MissingModelsBanner />
         <OnboardingModal />
         <MediaLightbox />
         <StudioToaster theme={theme} />

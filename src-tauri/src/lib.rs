@@ -151,6 +151,9 @@ pub fn run() {
             commands::delete_generation_record,
             commands::delete_generation_records,
             commands::clear_failed_generation_records,
+            commands::get_kit_status,
+            commands::launch_legacy_desktop,
+            commands::optimize_prompt,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TELA Studio")
@@ -160,6 +163,7 @@ pub fn run() {
                     if let Some(mcp) = mcp_for_exit.read().await.clone() {
                         mcp.stop().await;
                     }
+                    commands::shutdown_llama().await;
                     supervisor_for_exit.stop().await;
                 });
             }

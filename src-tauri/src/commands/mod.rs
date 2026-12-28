@@ -1,10 +1,13 @@
 //! 平台无关核心命令层（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一套业务入口）
 
+mod kit;
 mod models;
 mod project;
 mod quick;
 mod render;
 mod system;
+
+pub(crate) use kit::{release_before_gpu_work, shutdown_llama};
 
 #[cfg(feature = "desktop")]
 mod tauri_cmds;
@@ -128,6 +131,7 @@ pub struct ServerDirListing {
 
 /// 平台无关的核心命令实现（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一份业务代码）
 pub mod ops {
+    pub use super::kit::{get_kit_status, launch_legacy_desktop, optimize_prompt};
     pub use super::models::*;
     pub use super::project::*;
     pub use super::quick::*;

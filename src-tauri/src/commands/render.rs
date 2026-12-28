@@ -11,6 +11,7 @@ pub async fn run_director_shot(
     project_id: String,
     shot_id: String,
 ) -> AppResult<DirectorProject> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     client::render_director_shot(
         &state.events,
@@ -30,6 +31,7 @@ pub async fn run_director_batch(
     project_id: String,
     shot_ids: Vec<String>,
 ) -> AppResult<DirectorProject> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     let mut latest = store::get_project(&state.paths, &project_id)?;
     for (idx, sid) in shot_ids.into_iter().enumerate() {
@@ -74,6 +76,7 @@ pub async fn upscale_shot_take(
     take_id: String,
     upscaler: String,
 ) -> AppResult<DirectorProject> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     client::upscale_shot_take(
         &state.events,
@@ -94,6 +97,7 @@ pub async fn generate_workshop_image(
     state: &AppState,
     request: WorkshopImageRequest,
 ) -> AppResult<WorkshopImageResponse> {
+    crate::commands::release_before_gpu_work().await;
     let cfg = state.config.read().await.clone();
     client::generate_workshop_image(
         Some(&state.events),

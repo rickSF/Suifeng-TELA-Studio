@@ -42,6 +42,7 @@ import {
   directorTakeToFallbackRecord,
   GenerationDetailModal
 } from '@/features/history/GenerationDetailModal'
+import { PromptOptimizeButton } from '@/features/kit/KitUi'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -1271,6 +1272,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
               <IconFileDescription className="size-4 text-[var(--studio-accent)]" />
               画面与动作描述
             </span>
+            <PromptOptimizeButton value={shot.prompt} onChange={handlePromptChange} kind="video" />
           </div>
 
           <DirectorMentionEditor

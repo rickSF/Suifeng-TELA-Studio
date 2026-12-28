@@ -198,9 +198,10 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
     let has_audio_vae = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("minimax_h3_audio_vae"));
-    let has_image_vae = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("ostris_h3_image_vae"));
+    let has_image_vae = vaes.iter().any(|m| {
+        let l = m.to_lowercase();
+        l.contains("ostris_h3_image_vae") || l.contains("minimax_h3_image_vae")
+    });
     let has_preview_tae = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("taeh3"));
