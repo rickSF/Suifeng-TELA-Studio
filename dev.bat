@@ -1,5 +1,6 @@
 @echo off
 cd /d "%~dp0"
+set "CARGO_TARGET_DIR=%CD%\src-tauri\target"
 echo Starting TELA Studio (Hot Reload Dev Mode)...
-pnpm tauri:dev
+call pnpm tauri:dev
 if errorlevel 1 pause
