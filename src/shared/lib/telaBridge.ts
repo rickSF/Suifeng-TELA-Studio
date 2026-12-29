@@ -60,15 +60,22 @@ export interface KitStatus {
 }
 
 export interface StudioMediaRequest {
-  action: 'clone' | 'asr' | 'mv'
+  action: 'clone' | 'asr'
   source: string
   text?: string
-  clips?: string[]
-  layout?: '16:9' | '9:16' | '1:1'
+}
+
+export interface MvRequest {
+  source: string
+  idea: string
+  title: string
+  reference?: string
+  layout: '16:9' | '9:16' | '1:1'
+  pace: number
 }
 
 export interface StudioMediaResult {
-  action: StudioMediaRequest['action']
+  action: StudioMediaRequest['action'] | 'mv'
   createdAt: number
   file: string
   subtitle: string | null
@@ -242,6 +249,7 @@ const LONG_RUNNING_WEB_CMDS = new Set([
   'download_model_pack',
   'download_model_file',
   'detect_video_scenes',
+  'create_mv_project',
   'run_studio_media',
   'optimize_prompt'
 ])
@@ -832,6 +840,7 @@ export const telaApi = {
 
   // 整合包增强层（教程 / 配音与 MV / 本地提示词 AI 优化）
   getKitStatus: () => rpcInvoke<KitStatus>('get_kit_status'),
+  createMvProject: (request: MvRequest) => rpcInvoke<DirectorProject>('create_mv_project', { request }),
   listStudioMedia: () => rpcInvoke<StudioMediaResult[]>('list_studio_media'),
   runStudioMedia: (request: StudioMediaRequest) =>
     rpcInvoke<StudioMediaResult>('run_studio_media', { request }),

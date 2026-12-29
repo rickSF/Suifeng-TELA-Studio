@@ -2,6 +2,7 @@
 
 mod kit;
 mod studio_media;
+mod mv;
 mod models;
 mod project;
 mod quick;
@@ -132,6 +133,7 @@ pub struct ServerDirListing {
 
 /// 平台无关的核心命令实现（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一份业务代码）
 pub mod ops {
+    pub use super::mv::{create_mv_project, MvRequest};
     pub use super::studio_media::{list_studio_media, run_studio_media, StudioMediaRequest};
     pub use super::kit::{get_kit_status, optimize_prompt};
     pub use super::models::*;

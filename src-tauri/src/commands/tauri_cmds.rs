@@ -503,6 +503,14 @@ pub async fn get_kit_status(state: State<'_, AppState>) -> AppResult<KitStatus> 
 }
 
 #[tauri::command]
+pub async fn create_mv_project(
+    state: State<'_, AppState>,
+    request: ops::MvRequest,
+) -> AppResult<DirectorProject> {
+    ops::create_mv_project(&state, request).await
+}
+
+#[tauri::command]
 pub async fn list_studio_media(state: State<'_, AppState>) -> AppResult<Vec<StudioMediaResult>> {
     ops::list_studio_media(&state).await
 }

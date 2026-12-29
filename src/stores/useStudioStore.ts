@@ -66,6 +66,7 @@ interface StudioState {
   projects: DirectorProjectSummary[]
   activeProject: DirectorProject | null
   activeShotId: string | null
+  mvBatchProjectId: string | null
   dirty: boolean
   saving: boolean
 
@@ -155,6 +156,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   projects: [],
   activeProject: null,
   activeShotId: null,
+  mvBatchProjectId: null,
   dirty: false,
   saving: false,
 
@@ -321,7 +323,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             liveJobs: { ...s.liveJobs, [ev.shotId]: ev }
           }))
           if (ev.status === 'completed') {
-            if (!isTauriRuntime()) {
+            if (!isTauriRuntime() || get().mvBatchProjectId === ev.projectId) {
               void get().refreshProjects()
               const cur = get().activeProject
               if (cur && ev.projectId === cur.id && !get().dirty) {
@@ -954,8 +956,29 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   runBatch: async (shotIds) => {
     const proj = get().activeProject
-    if (!proj || shotIds.length === 0) return
+    if (!proj || shotIds.length === 0 || get().mvBatchProjectId) return
     await get().flushSave()
+    if (proj.syncToAudio) {
+      if (get().dirty || get().activeProject?.id !== proj.id) return
+      set({ mvBatchProjectId: proj.id })
+      try {
+        const saved = await telaApi.runDirectorBatch(proj.id, shotIds)
+        const remaining = saved.shots.filter((s) => !s.takes.length).length
+        get().pushToast(remaining ? 'info' : 'success', remaining
+          ? 'MV 还有 ' + remaining + ' 镜未生成，可在批量生成菜单里选择「仅生成未出片」'
+          : 'MV 画面已就绪，可在导演台合并导出并保留原始音轨')
+      } catch (err) {
+        if (!String(err).includes('已取消')) get().pushToast('error', String(err))
+      } finally {
+        // Each completed take is already saved, including on cancellation or partial failure.
+        const fresh = await telaApi.getProject(proj.id).catch(() => null)
+        if (fresh && get().activeProject?.id === proj.id && !get().dirty) set({ activeProject: fresh })
+        set({ mvBatchProjectId: null })
+        void get().refreshProjects()
+        void get().refreshEngineStatus()
+      }
+      return
+    }
     try {
       const updated = await telaApi.runDirectorBatch(proj.id, shotIds)
       const projects = await telaApi.listProjects()

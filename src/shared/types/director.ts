@@ -406,6 +406,7 @@ export interface DirectorProject {
   shared: DirectorSharedAssets
   runSelectEnabled: boolean
   shots: DirectorShot[]
+  syncToAudio?: boolean
   videoTrackMuted?: boolean
   videoTrackVolume?: number
   audioTracks?: DirectorAudioTrack[]

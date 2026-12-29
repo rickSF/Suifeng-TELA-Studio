@@ -177,6 +177,7 @@ pub fn build_default_project(
         run_select_enabled: false,
         shots,
         video_track_muted: false,
+        sync_to_audio: false,
         video_track_volume: 1.0,
         audio_tracks: vec![DirectorAudioTrack {
             id: format!("atrk_{}", &Uuid::new_v4().simple().to_string()[..8]),
@@ -460,7 +461,11 @@ pub fn register_take(
             .unwrap_or(false);
     if !is_upscale {
         shot.trim_start_sec = 0.0;
-        shot.trim_end_sec = 0.0;
+        shot.trim_end_sec = if proj.sync_to_audio {
+            (take.duration_sec.unwrap_or(shot.duration_sec) - shot.duration_sec).max(0.0)
+        } else {
+            0.0
+        };
     }
     shot.takes.insert(0, take);
     shot.active_take_id = Some(tid);

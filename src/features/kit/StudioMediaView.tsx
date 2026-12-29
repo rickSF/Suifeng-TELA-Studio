@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  IconArrowDown,
-  IconArrowUp,
   IconFileMusic,
   IconMicrophone,
   IconMovie,
@@ -16,18 +14,18 @@ import {
   isTauriRuntime,
   telaApi,
   type KitStatus,
-  type StudioMediaRequest,
+  type MvRequest,
   type StudioMediaResult
 } from '@/shared/lib/telaBridge'
 import type { GenerationRecord } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
-type Action = StudioMediaRequest['action']
+type Action = StudioMediaResult['action']
 type Asset = { path: string; label: string }
 const modes = {
   clone: { title: '音色配音', icon: IconMicrophone, submit: '生成配音', format: 'WAV' },
   asr: { title: '语音转字幕', icon: IconSubtitles, submit: '识别语音', format: 'TXT' },
-  mv: { title: 'MV 合成', icon: IconMovie, submit: '导出 MV', format: 'MP4' }
+  mv: { title: 'AI 导演 MV', icon: IconMovie, submit: '生成分镜并进入导演台', format: 'MP4' }
 }
 const panel = 'rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-5'
 const field =
@@ -51,7 +49,9 @@ function ResultPreview({
   return (
     <section className={cn(panel, 'space-y-4')}>
       <div className="flex items-center justify-between gap-2">
-        <h2 className="font-semibold">{modes[result.action].title}结果</h2>
+        <h2 className="font-semibold">
+          {result.action === 'mv' ? '已导出的 MV' : modes[result.action].title + '结果'}
+        </h2>
         <span className="text-xs text-muted-foreground">
           {new Date(result.createdAt).toLocaleString()}
         </span>
@@ -99,14 +99,31 @@ export function StudioMediaView({ active }: { active: boolean }) {
   const [mode, setMode] = useState<Action>('clone')
   const [kit, setKit] = useState<KitStatus>()
   const [sources, setSources] = useState<Partial<Record<Action, Asset>>>({})
-  const [clips, setClips] = useState<Asset[]>([])
-  const [layout, setLayout] = useState<StudioMediaRequest['layout']>('16:9')
+  const [idea, setIdea] = useState('')
+  const [title, setTitle] = useState('')
+  const [reference, setReference] = useState<Asset>()
+  const [duration, setDuration] = useState(0)
+  const [autoRender, setAutoRender] = useState(false)
+  const [pace, setPace] = useState(6)
+  const videoReady = useStudioStore((s) => !!s.doctor?.inventory.videoReady)
+  const estimate = duration > 0 ? Math.min(120, Math.max(2, Math.round(duration / pace))) : 0
+  const [layout, setLayout] = useState<MvRequest['layout']>('16:9')
   const [text, setText] = useState('')
   const [recent, setRecent] = useState<GenerationRecord[]>([])
   const [results, setResults] = useState<StudioMediaResult[]>([])
   const [selected, setSelected] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'import' | Action>()
+  const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    if (busy !== 'mv') return
+    const start = Date.now()
+    const timer = window.setInterval(
+      () => setElapsed(Math.floor((Date.now() - start) / 1000)),
+      1000
+    )
+    return () => window.clearInterval(timer)
+  }, [busy])
   const refresh = useCallback(async () => {
     try {
       const [status, saved, history] = await Promise.all([
@@ -129,6 +146,7 @@ export function StudioMediaView({ active }: { active: boolean }) {
   const source = sources[mode]
   const result = results.find((r) => r.file === selected) ?? results[0]
   const audio = kit?.audio
+  const needsLlm = mode === 'mv' && !kit?.llamaReady
   const missing =
     mode === 'clone' && !audio?.clone
       ? 'tts/IndexTTS2.5-GGUF'
@@ -141,24 +159,23 @@ export function StudioMediaView({ active }: { active: boolean }) {
     : mode !== 'mv' && !audio.runtime
       ? '未找到 tools/audio 音频引擎，请重新解压完整整合包。'
       : ''
-  const available = recent.filter((item) => mode === 'mv' || item.mediaKind === 'video')
+  const available = recent.filter((item) => item.mediaKind === (mode === 'mv' ? 'image' : 'video'))
   const choose = (asset: Asset, visual: boolean) => {
-    if (visual) {
-      if (clips.length >= 32) return setError('最多可添加 32 个画面')
-      setClips((prev) => [...prev, asset])
-    } else setSources((prev) => ({ ...prev, [mode]: asset }))
+    if (visual) setReference(asset)
+    else {
+      if (mode === 'mv') setDuration(0)
+      setSources((prev) => ({ ...prev, [mode]: asset }))
+    }
   }
-  const pick = async (kind: 'audio' | 'video' | 'visual') => {
+  const pick = async (kind: 'audio' | 'video' | 'image') => {
     setError('')
     setBusy('import')
     try {
-      const files = await telaApi.pickMediaFiles(kind, kind === 'visual')
-      if (kind === 'visual' && clips.length + files.length > 32)
-        throw new Error('最多可添加 32 个画面')
-      for (const file of files)
+      const [file] = await telaApi.pickMediaFiles(kind, false)
+      if (file)
         choose(
           { path: await telaApi.stageQuickInput(file), label: basename(file) },
-          kind === 'visual'
+          kind === 'image'
         )
     } catch (err) {
       setError(message(err))
@@ -166,31 +183,43 @@ export function StudioMediaView({ active }: { active: boolean }) {
       setBusy(undefined)
     }
   }
-  const move = (index: number, delta: number) => {
-    const next = [...clips]
-    const [item] = next.splice(index, 1)
-    next.splice(index + delta, 0, item)
-    setClips(next)
-  }
   const run = async () => {
     if (!source || busy) return
+    setElapsed(0)
     setBusy(mode)
     setError('')
     try {
+      if (mode === 'mv') {
+        const project = await telaApi.createMvProject({
+          source: source.path,
+          layout,
+          pace,
+          idea: idea.trim(),
+          title: title.trim(),
+          reference: reference?.path
+        })
+        const studio = useStudioStore.getState()
+        await studio.refreshProjects()
+        const current = useStudioStore.getState()
+        if (current.viewMode !== 'home' || current.homeSection !== 'audio') {
+          pushToast('success', '分镜已保存，请从全部项目打开「' + project.title + '」')
+          return
+        }
+        await studio.openProject(project.id)
+        if (useStudioStore.getState().activeProject?.id !== project.id) return
+        pushToast('success', '已创建 ' + project.shots.length + ' 个分镜，原始音轨已放入时间轴')
+        if (autoRender && videoReady) await studio.runBatch(project.shots.map((s) => s.id))
+        return
+      }
       const saved = await telaApi.runStudioMedia({
         action: mode,
         source: source.path,
-        ...(mode === 'clone'
-          ? { text: text.trim() }
-          : mode === 'mv'
-            ? { clips: clips.map((c) => c.path), layout }
-            : {})
+        text: mode === 'clone' ? text.trim() : undefined
       })
       setSelected(saved.file)
       setResults((prev) => [saved, ...prev.filter((item) => item.file !== saved.file)])
       pushToast('success', modes[mode].title + '已完成')
       await refresh()
-      if (mode === 'mv') void useStudioStore.getState().refreshHistoryCount()
     } catch (err) {
       setError(message(err))
     } finally {
@@ -233,6 +262,7 @@ export function StudioMediaView({ active }: { active: boolean }) {
             onClick={() => {
               setError('')
               void refresh()
+              void useStudioStore.getState().refreshDoctor()
             }}
           >
             <IconRefresh className="size-4" />
@@ -241,12 +271,18 @@ export function StudioMediaView({ active }: { active: boolean }) {
         </div>
         <div className="grid items-start gap-5 lg:grid-cols-[1.2fr_1fr]">
           <section className={cn(panel, 'min-w-0 space-y-5')}>
-            {kit && (engineError || missing || noAlign) && (
+            {kit && (engineError || missing || noAlign || needsLlm) && (
               <div className="space-y-2 rounded-xl bg-amber-500/10 p-3 text-sm">
                 {engineError ? (
                   <p>{engineError}</p>
                 ) : (
                   <>
+                    {needsLlm && (
+                      <p>
+                        AI 分镜需要本地提示词模型，请将 GGUF 主模型放入 <code>models/llm</code>{' '}
+                        后重新检测。
+                      </p>
+                    )}
                     {missing && (
                       <p>
                         缺少模型，请放入{' '}
@@ -286,7 +322,7 @@ export function StudioMediaView({ active }: { active: boolean }) {
                 {mode === 'clone'
                   ? '使用本人或已获授权的清晰单人录音，最多取前 30 秒。'
                   : mode === 'mv'
-                    ? '导入音频，或在配音结果中选择「用作 MV 音轨」。'
+                    ? '选择 1 秒至 10 分钟的音频，也可以直接使用配音结果。'
                     : '从音频或视频的第一条音轨提取人声，保存识别文本和可用字幕。'}
               </p>
               <div className="flex flex-wrap gap-2">
@@ -309,37 +345,145 @@ export function StudioMediaView({ active }: { active: boolean }) {
                     className="h-10 w-full"
                     controls
                     preload="metadata"
+                    key={mode + source.path}
+                    onLoadedMetadata={(e) => {
+                      if (mode === 'mv' && Number.isFinite(e.currentTarget.duration))
+                        setDuration(e.currentTarget.duration)
+                    }}
                     src={buildMediaUrl(source.path)}
                   />
                 </div>
               )}
               {mode === 'mv' && (
                 <>
-                  <h2 className="pt-2 font-semibold">
-                    画面顺序{' '}
-                    <span className="text-sm text-muted-foreground">{clips.length} / 32</span>
-                  </h2>
-                  <p className="text-sm text-muted-foreground">
-                    按音轨时长均分，每个片段循环或裁短。保留完整画面，原视频静音。
-                  </p>
+                  <div className="space-y-2 pt-2">
+                    <label htmlFor="mv-idea" className="font-semibold">
+                      画面构想
+                    </label>
+                    <textarea
+                      id="mv-idea"
+                      className={cn(field, 'mt-2 min-h-28 resize-y leading-relaxed')}
+                      placeholder="写下主角、故事和画面风格。例如，清晨一艘红纸船穿过芦苇，沿水面漂向远处灯塔，柔和的胶片色调。"
+                      value={idea}
+                      maxLength={800}
+                      onChange={(e) => setIdea(e.target.value)}
+                    />
+                    <input
+                      className={field}
+                      aria-label="项目名称"
+                      placeholder="项目名称（留空由分镜命名）"
+                      value={title}
+                      maxLength={60}
+                      onChange={(e) => setTitle(e.target.value)}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="text-sm font-medium">
+                      画幅
+                      <select
+                        className={cn(field, 'mt-1.5')}
+                        value={layout}
+                        onChange={(e) => setLayout(e.target.value as MvRequest['layout'])}
+                      >
+                        <option value="16:9">横屏 16:9</option>
+                        <option value="9:16">竖屏 9:16</option>
+                        <option value="1:1">方形 1:1</option>
+                      </select>
+                    </label>
+                    <label className="text-sm font-medium">
+                      剪辑节奏
+                      <select
+                        className={cn(field, 'mt-1.5')}
+                        value={pace}
+                        onChange={(e) => setPace(Number(e.target.value))}
+                      >
+                        <option value={2}>快切 · 约 2 秒</option>
+                        <option value={4}>明快 · 约 4 秒</option>
+                        <option value={6}>叙事 · 约 6 秒</option>
+                        <option value={8}>舒缓 · 约 8 秒</option>
+                      </select>
+                    </label>
+                  </div>
                   <div className="flex flex-wrap items-center gap-3">
-                    <Button variant="secondary" onClick={() => void pick('visual')}>
-                      添加图片或视频
+                    {reference && (
+                      <img
+                        alt="主体参考"
+                        src={buildMediaUrl(reference.path)}
+                        className="size-14 rounded-lg object-cover"
+                      />
+                    )}
+                    <Button variant="secondary" size="sm" onClick={() => void pick('image')}>
+                      {reference ? '更换主体参考图' : '添加主体参考图（可选）'}
                     </Button>
+                    {reference && (
+                      <button aria-label="移除主体参考图" onClick={() => setReference(undefined)}>
+                        <IconX className="size-4" />
+                      </button>
+                    )}
+                  </div>
+                  {available.length > 0 && (
                     <select
-                      aria-label="画幅"
-                      className={cn(field, 'w-auto')}
-                      value={layout}
-                      onChange={(e) => setLayout(e.target.value as StudioMediaRequest['layout'])}
+                      aria-label="从历史选择参考图"
+                      className={field}
+                      value=""
+                      onChange={(e) => {
+                        const item = available.find((r) => r.id === e.target.value)
+                        if (item?.outputRelPath)
+                          setReference({
+                            path: item.outputRelPath,
+                            label: basename(item.outputRelPath)
+                          })
+                      }}
                     >
-                      <option value="16:9">横屏 16:9</option>
-                      <option value="9:16">竖屏 9:16</option>
-                      <option value="1:1">方形 1:1</option>
+                      <option value="" disabled>
+                        从生成历史选择主体参考图
+                      </option>
+                      {available.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {basename(item.outputRelPath!)} · {item.prompt.slice(0, 32)}
+                        </option>
+                      ))}
                     </select>
+                  )}
+                  <div className="space-y-2 rounded-xl bg-[var(--studio-surface-2)] p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
+                      <span>
+                        {estimate ? '预计 ' + estimate + ' 镜' : '自动安排分镜'}
+                        {duration > 0 ? ' · ' + duration.toFixed(1) + ' 秒' : ''}
+                      </span>
+                      <span className="text-xs font-normal text-muted-foreground">
+                        {reference ? '主体参考生成' : '文生视频'} · 24 fps
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      本地 AI
+                      编写镜头，按音量变化调整切点。导演台保留整条原声，可改提示词、重做单镜或批量生成。最多
+                      120 镜。
+                    </p>
+                    <label className="flex cursor-pointer items-center gap-2 pt-1 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={autoRender && videoReady}
+                        disabled={!videoReady}
+                        onChange={(e) => setAutoRender(e.target.checked)}
+                      />
+                      分镜完成后立即逐镜生成
+                    </label>
+                    {!videoReady ? (
+                      <p className="text-xs leading-relaxed text-amber-600">
+                        可先生成分镜。渲染前请到模型中心补齐 H3 视频模型。
+                      </p>
+                    ) : (
+                      autoRender && (
+                        <p className="text-xs text-amber-600">
+                          所有镜头将依次使用本机显卡。长音轨建议先审分镜，试拍一镜。
+                        </p>
+                      )
+                    )}
                   </div>
                 </>
               )}
-              {available.length > 0 && (
+              {mode !== 'mv' && available.length > 0 && (
                 <select
                   className={field}
                   aria-label="从生成历史选择"
@@ -352,12 +496,12 @@ export function StudioMediaView({ active }: { active: boolean }) {
                           path: item.outputRelPath,
                           label: basename(item.outputRelPath) + ' · ' + item.prompt.slice(0, 32)
                         },
-                        mode === 'mv'
+                        false
                       )
                   }}
                 >
                   <option value="" disabled>
-                    {mode === 'mv' ? '从生成历史添加画面' : '从生成历史选择视频'}
+                    从生成历史选择视频
                   </option>
                   {available.map((item) => (
                     <option key={item.id} value={item.id}>
@@ -366,41 +510,6 @@ export function StudioMediaView({ active }: { active: boolean }) {
                   ))}
                 </select>
               )}
-              {mode === 'mv' &&
-                clips.map((clip, i) => (
-                  <div
-                    key={i}
-                    className="flex items-center gap-2 rounded-lg bg-[var(--studio-surface-2)] p-2 text-sm"
-                  >
-                    <span className="text-muted-foreground">{i + 1}</span>
-                    <span title={clip.path} className="flex-1 truncate">
-                      {clip.label}
-                    </span>
-                    <button
-                      aria-label="上移"
-                      className="p-1 disabled:opacity-30"
-                      disabled={i === 0}
-                      onClick={() => move(i, -1)}
-                    >
-                      <IconArrowUp className="size-4" />
-                    </button>
-                    <button
-                      aria-label="下移"
-                      className="p-1 disabled:opacity-30"
-                      disabled={i === clips.length - 1}
-                      onClick={() => move(i, 1)}
-                    >
-                      <IconArrowDown className="size-4" />
-                    </button>
-                    <button
-                      aria-label="移除"
-                      className="p-1"
-                      onClick={() => setClips(clips.filter((_, j) => i !== j))}
-                    >
-                      <IconX className="size-4" />
-                    </button>
-                  </div>
-                ))}
               {mode === 'clone' && (
                 <>
                   <div className="flex justify-between pt-2">
@@ -436,11 +545,19 @@ export function StudioMediaView({ active }: { active: boolean }) {
                   !!missing ||
                   !source ||
                   (mode === 'clone' && !text.trim()) ||
-                  (mode === 'mv' && !clips.length)
+                  (mode === 'mv' && (needsLlm || !idea.trim()))
                 }
                 onClick={() => void run()}
               >
-                {busy === 'import' ? '正在导入…' : busy ? '正在处理，请稍候…' : modes[mode].submit}
+                {busy === 'import'
+                  ? '正在导入…'
+                  : busy === 'mv'
+                    ? '正在分析音轨并编写分镜 · ' + elapsed + ' 秒'
+                    : busy
+                      ? '正在处理，请稍候…'
+                      : mode === 'mv' && autoRender && videoReady
+                        ? '创建项目并逐镜生成'
+                        : modes[mode].submit}
               </Button>
               {busy && busy !== 'import' && (
                 <Button
@@ -463,6 +580,10 @@ export function StudioMediaView({ active }: { active: boolean }) {
                     ...prev,
                     [next]: { path: result.file, label: '配音 · ' + result.text.slice(0, 36) }
                   }))
+                  if (next === 'mv') {
+                    setIdea((prev) => (prev.trim() ? prev : result.text.slice(0, 800)))
+                    setDuration(0)
+                  }
                   setMode(next)
                   setError('')
                 }}
@@ -470,10 +591,15 @@ export function StudioMediaView({ active }: { active: boolean }) {
             )}
             <section className={cn(panel, 'space-y-3')}>
               <h2 className="font-semibold">最近导出</h2>
+              {mode === 'mv' && (
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  MV 会保存为独立项目。可在「全部项目」继续创作，完成后从导演台导出 MP4。
+                </p>
+              )}
               {!results.length ? (
                 <p className="text-sm leading-relaxed text-muted-foreground">
-                  完成后可在这里试听配音、查看字幕或播放 MV。文件保存在整合包的 outputs/studio
-                  目录。
+                  音频和字幕保存在 outputs/studio，MV 工程请从「全部项目」打开。工程文件保存在
+                  projects 目录。
                 </p>
               ) : (
                 <div className="max-h-72 space-y-1 overflow-y-auto">

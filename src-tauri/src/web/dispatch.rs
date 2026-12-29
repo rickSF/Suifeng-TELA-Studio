@@ -306,6 +306,7 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
 
         // 整合包增强层：教程/配音与 MV/本地提示词优化
         "get_kit_status" => to_val(ops::get_kit_status(state).await?),
+        "create_mv_project" => invoke_ret!(state, args, ops::create_mv_project, { request: ops::MvRequest }),
         "list_studio_media" => to_val(ops::list_studio_media(state).await?),
         "run_studio_media" => invoke_ret!(state, args, ops::run_studio_media, { request: ops::StudioMediaRequest }),
         "optimize_prompt" => invoke_ret!(state, args, ops::optimize_prompt, {

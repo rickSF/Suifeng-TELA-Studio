@@ -254,7 +254,9 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
           {stats.skipped > 0 && (
             <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-[13px] text-amber-800 dark:text-amber-200">
               <AlertTriangle className="size-4 shrink-0" />
-              <span>有 {stats.skipped} 个分镜尚未生成成片，导出时将自动跳过。</span>
+              <span>有 {stats.skipped} 个分镜尚未生成成片，导出时将自动跳过。
+                {project.syncToAudio && '跳过镜头会使后续画面与音轨错位，建议先用「仅生成未出片」补齐。'}
+              </span>
             </div>
           )}
 

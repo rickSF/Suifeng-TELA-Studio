@@ -385,6 +385,9 @@ pub struct DirectorProject {
     /// 主视频轨声音静音开关（多轨配音/配乐时可一键关闭画面自带音轨）
     #[serde(default)]
     pub video_track_muted: bool,
+    /// Preserve planned cut points when the renderer rounds each shot up to 17k+5 frames.
+    #[serde(default)]
+    pub sync_to_audio: bool,
     /// 主视频轨音量倍率 (0.0 ~ 2.0)
     #[serde(default = "default_one")]
     pub video_track_volume: f64,

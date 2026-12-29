@@ -1,7 +1,6 @@
 //! Studio-owned voice, subtitle and media assembly jobs. No desktop sidecar or local API.
 use super::AppState;
 use crate::error::{AppError, AppResult};
-use crate::history::{record_generation, GenerationRecord};
 use crate::paths::AppPaths;
 use crate::process::silent_tokio_cmd;
 use crate::project::store::now_ms;
@@ -75,10 +74,6 @@ pub struct StudioMediaRequest {
     source: String,
     #[serde(default)]
     text: String,
-    #[serde(default)]
-    clips: Vec<String>,
-    #[serde(default)]
-    layout: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -126,7 +121,7 @@ const STILL: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp"];
 const VIDEO: &[&str] = &["mp4", "mov", "webm", "avi", "mkv"];
 const AUDIO: &[&str] = &["mp3", "wav", "flac", "aac", "m4a", "ogg"];
 
-fn input(paths: &AppPaths, rel: &str, visual: bool) -> AppResult<PathBuf> {
+pub(super) fn input(paths: &AppPaths, rel: &str, visual: bool) -> AppResult<PathBuf> {
     let normalized = rel.replace('\\', "/");
     let path = paths.resolve_safe_rel_path(&normalized)?;
     let extension = ext(&path);
@@ -154,6 +149,10 @@ fn input(paths: &AppPaths, rel: &str, visual: bool) -> AppResult<PathBuf> {
     Ok(path)
 }
 
+pub(super) fn is_still(path: &Path) -> bool {
+    STILL.contains(&ext(path).as_str())
+}
+
 fn ext(p: &Path) -> String {
     p.extension()
         .unwrap_or_default()
@@ -161,7 +160,11 @@ fn ext(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-async fn execute(state: &AppState, cmd: &mut Command, label: &str) -> AppResult<Vec<u8>> {
+pub(super) async fn execute(
+    state: &AppState,
+    cmd: &mut Command,
+    label: &str,
+) -> AppResult<Vec<u8>> {
     let task = cmd.kill_on_drop(true).output();
     tokio::pin!(task);
     let mut interval = tokio::time::interval(Duration::from_millis(300));
@@ -366,121 +369,6 @@ async fn voice(
     Ok(())
 }
 
-async fn assemble(
-    state: &AppState,
-    req: &StudioMediaRequest,
-    src: &Path,
-    dir: &Path,
-    result: &mut StudioMediaResult,
-) -> AppResult<(u32, u32, f64)> {
-    let paths = &state.paths;
-    if !(1..=32).contains(&req.clips.len()) {
-        return Err(AppError::msg("请选择 1 到 32 个画面"));
-    }
-    let clips: Vec<_> = req
-        .clips
-        .iter()
-        .map(|rel| input(paths, rel, true))
-        .collect::<AppResult<_>>()?;
-    let (w, h) = match req.layout.as_str() {
-        "16:9" => (1280, 720),
-        "9:16" => (720, 1280),
-        "1:1" => (960, 960),
-        _ => return Err(AppError::msg("不支持的画幅")),
-    };
-    let mut probe = silent_tokio_cmd(&paths.ffprobe_bin);
-    probe
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(src);
-    let data = execute(state, &mut probe, "读取音轨").await?;
-    let secs = String::from_utf8_lossy(&data)
-        .trim()
-        .parse::<f64>()
-        .unwrap_or(0.);
-    if !(0.1..=3600.).contains(&secs) {
-        return Err(AppError::msg("请选择长度在 0.1 秒到 60 分钟之间的音频"));
-    }
-    let total = (secs * 24.).ceil() as usize;
-    if total < clips.len() {
-        return Err(AppError::msg("音轨太短，请减少画面数量"));
-    }
-    let mut list = String::new();
-    for (i, clip) in clips.iter().enumerate() {
-        let frames = (i + 1) * total / clips.len() - i * total / clips.len();
-        let name = format!("part-{i}.mp4");
-        let mut ff = silent_tokio_cmd(&paths.ffmpeg_bin);
-        ff.current_dir(dir).args(["-v", "error", "-nostdin"]);
-        if STILL.contains(&ext(clip).as_str()) {
-            ff.args(["-loop", "1", "-framerate", "24"]);
-        } else {
-            ff.args(["-stream_loop", "-1"]);
-        }
-        let filter=format!("fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p");
-        ff.arg("-i").arg(clip).args([
-            "-an",
-            "-vf",
-            &filter,
-            "-frames:v",
-            &frames.to_string(),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-threads",
-            "4",
-            &name,
-        ]);
-        execute(state, &mut ff, &format!("合成第 {} 个画面", i + 1)).await?;
-        list += &format!("file '{name}'\n");
-    }
-    fs::write(dir.join("parts.txt"), list)?;
-    let mut ff = silent_tokio_cmd(&paths.ffmpeg_bin);
-    ff.current_dir(dir)
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-f",
-            "concat",
-            "-safe",
-            "1",
-            "-i",
-            "parts.txt",
-            "-i",
-        ])
-        .arg(src)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            "-t",
-            &secs.to_string(),
-            "mv.mp4",
-        ]);
-    execute(state, &mut ff, "合成音轨").await?;
-    result.file += "mv.mp4";
-    result.text = format!("{} 个画面 · {} · {:.1} 秒", clips.len(), req.layout, secs);
-    Ok((w, h, secs))
-}
-
 pub async fn run_studio_media(
     state: &AppState,
     request: StudioMediaRequest,
@@ -488,7 +376,6 @@ pub async fn run_studio_media(
     let label = match request.action.as_str() {
         "clone" => "音色配音",
         "asr" => "语音转字幕",
-        "mv" => "MV 合成",
         _ => return Err(AppError::msg("未知音视频操作")),
     };
     let src = input(&state.paths, &request.source, false)?;
@@ -510,49 +397,20 @@ pub async fn run_studio_media(
         text: String::new(),
     };
     let run = async {
-        let shape = if request.action == "mv" {
-            Some(assemble(state, &request, &src, &dir, &mut result).await?)
-        } else {
-            voice(state, &request, &src, &dir, &mut result).await?;
-            None
-        };
+        voice(state, &request, &src, &dir, &mut result).await?;
         if fs::metadata(state.paths.resolve_safe_rel_path(&result.file)?)?.len() == 0 {
             return Err(AppError::msg("没有生成有效的结果文件"));
         }
         fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&result)?)?;
-        if let Some((w, h, secs)) = shape {
-            let mut rec = GenerationRecord::new(
-                "studio_media",
-                "video",
-                "mv",
-                "succeeded",
-                start,
-                now_ms() - start,
-                &result.text,
-            );
-            rec.source_label = "配音与 MV".into();
-            rec.task_label = "MV 合成".into();
-            rec.output_rel_path = Some(result.file.clone());
-            rec.width = Some(w);
-            rec.height = Some(h);
-            rec.media_duration_sec = Some(secs);
-            rec.fps = Some(24);
-            rec.aspect_ratio = Some(request.layout.clone());
-            rec.model = Some("FFmpeg".into());
-            record_generation(Some(&state.events), &state.paths, rec)?;
-        }
         Ok(result)
     }
     .await;
     // Remove only temporary files from this job, never imported media or models.
-    for name in ["parts.txt", "input.wav", "words.json"] {
+    for name in ["input.wav", "words.json"] {
         let _ = fs::remove_file(dir.join(name));
     }
-    for i in 0..request.clips.len().min(32) {
-        let _ = fs::remove_file(dir.join(format!("part-{i}.mp4")));
-    }
     if run.is_err() && !dir.join("result.json").is_file() {
-        for name in ["voice.wav", "transcript.txt", "captions.srt", "mv.mp4"] {
+        for name in ["voice.wav", "transcript.txt", "captions.srt"] {
             let _ = fs::remove_file(dir.join(name));
         }
         let _ = fs::remove_dir(&dir);

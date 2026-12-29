@@ -432,17 +432,8 @@ fn clean_llm_output(raw: &str) -> String {
     s.trim().to_string()
 }
 
-pub async fn optimize_prompt(
-    state: &AppState,
-    prompt: String,
-    action: Option<String>,
-    language: Option<String>,
-    kind: Option<String>,
-) -> AppResult<PromptOptimizeResponse> {
-    let prompt = prompt.trim().to_string();
-    if prompt.is_empty() {
-        return Err(AppError::msg("请先输入原始提示词"));
-    }
+/// Called while holding the prompt or GPU lock.
+pub(super) async fn local_llm(state: &AppState) -> AppResult<(u16, PathBuf)> {
     let root = state.paths.root_dir.clone();
     let manifest = load_manifest(&root);
     let server = find_llama_server(&root, &manifest).ok_or_else(|| {
@@ -458,6 +449,56 @@ pub async fn optimize_prompt(
         ))
     })?;
 
+    if state.supervisor.connection_info().await.is_some() {
+        state.supervisor.free_vram().await?;
+    }
+    // 输入只有文本，默认无需加载视觉投影模型，避免浪费显存或配错 GGUF。
+    let explicit_mmproj = manifest.llm_mmproj.as_ref().and(mmproj.as_deref());
+    let port = ensure_llama_started(&root, &server, &model, explicit_mmproj).await?;
+    Ok((port, model))
+}
+
+pub(super) async fn complete(port: u16, body: serde_json::Value) -> AppResult<String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|e| AppError::msg(format!("初始化 HTTP 客户端失败: {e}")))?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| AppError::msg(format!("调用本地提示词模型失败: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::msg(format!(
+            "本地提示词模型返回错误 {status}: {}",
+            text.chars().take(500).collect::<String>()
+        )));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::msg(format!("解析提示词模型响应失败: {e}")))?;
+    let raw = val["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| AppError::msg("提示词模型未返回有效文本"))?;
+    Ok(raw.to_owned())
+}
+
+pub async fn optimize_prompt(
+    state: &AppState,
+    prompt: String,
+    action: Option<String>,
+    language: Option<String>,
+    kind: Option<String>,
+) -> AppResult<PromptOptimizeResponse> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(AppError::msg("请先输入原始提示词"));
+    }
     let action = action.unwrap_or_else(|| "expand".to_string());
     let language = language.unwrap_or_else(|| "en".to_string());
     let kind = kind.unwrap_or_else(|| "video".to_string());
@@ -481,18 +522,8 @@ pub async fn optimize_prompt(
         return Err(AppError::msg("正在生成，请在任务结束后再优化提示词。"));
     }
     let _guard = state.render_ctrl.acquire_prompt().await;
-    if state.supervisor.connection_info().await.is_some() {
-        state.supervisor.free_vram().await?;
-    }
-    // 输入只有文本，默认无需加载视觉投影模型，避免浪费显存或配错 GGUF。
-    let explicit_mmproj = manifest.llm_mmproj.as_ref().and(mmproj.as_deref());
-    let port = ensure_llama_started(&root, &server, &model, explicit_mmproj).await?;
+    let (port,model) = local_llm(state).await?;
     let started = Instant::now();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| AppError::msg(format!("初始化 HTTP 客户端失败: {e}")))?;
     let sys = build_system_prompt(kind, action, language);
     let body = serde_json::json!({
         "model": "local",
@@ -506,28 +537,8 @@ pub async fn optimize_prompt(
         "stream": false,
         "chat_template_kwargs": { "enable_thinking": false }
     });
-    let resp = client
-        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| AppError::msg(format!("调用本地提示词模型失败: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::msg(format!(
-            "本地提示词模型返回错误 {status}: {}",
-            text.chars().take(500).collect::<String>()
-        )));
-    }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::msg(format!("解析提示词模型响应失败: {e}")))?;
-    let raw = val["choices"][0]["message"]["content"]
-        .as_str()
-        .ok_or_else(|| AppError::msg("提示词模型未返回有效文本"))?;
-    let text = clean_llm_output(raw);
+    let raw = complete(port, body).await?;
+    let text = clean_llm_output(&raw);
     if text.is_empty() {
         return Err(AppError::msg("提示词模型返回为空，请重试或换一个操作"));
     }

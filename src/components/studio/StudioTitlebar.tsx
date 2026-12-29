@@ -62,6 +62,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const project = useStudioStore((s) => s.activeProject)
   const doctor = useStudioStore((s) => s.doctor)
   const liveJobs = useStudioStore((s) => s.liveJobs)
+  const mvBatchProjectId = useStudioStore((s) => s.mvBatchProjectId)
   const dirty = useStudioStore((s) => s.dirty)
   const saving = useStudioStore((s) => s.saving)
   const canUndo = useStudioStore((s) => s.undoStack.length > 0)
@@ -95,7 +96,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const activeJobCount = Object.values(liveJobs).filter(
     (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
   ).length
-  const isBusy = activeJobCount > 0 || batchSubmitting
+  const isBusy = activeJobCount > 0 || batchSubmitting || mvBatchProjectId === project.id
   const hasRenderedShots = Boolean(project.shots.some((s) => s.takes.length > 0))
   const unrenderedIds = project.shots.filter((s) => s.takes.length === 0).map((s) => s.id)
   const selectedIds = project.shots.filter((s) => s.selectedForRun).map((s) => s.id)
@@ -735,7 +736,9 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
           <div className="flex items-center gap-1.5">
             <Button size="pill" variant="secondary" disabled className="opacity-90">
               <Loader2 className="animate-spin text-[var(--studio-accent)]" />
-              生成中 ({Math.max(1, activeJobCount)})
+              {project.syncToAudio
+                ? 'MV 已出片 ' + (project.shots.length - unrenderedIds.length) + '/' + project.shots.length
+                : '生成中 (' + Math.max(1, activeJobCount) + ')'}
             </Button>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -762,7 +765,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
             >
               <Play className="size-3.5 fill-current" />
               <span>
-                批量生成
+                {project.syncToAudio ? '逐镜生成' : '批量生成'}
                 {project.shots.length > 1 ? ` (${defaultBatchTargets.length}镜)` : ''}
               </span>
             </button>
