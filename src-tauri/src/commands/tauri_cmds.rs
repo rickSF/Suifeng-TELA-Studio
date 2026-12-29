@@ -20,8 +20,27 @@ use crate::tela::doctor::DoctorReport;
 use crate::tela::supervisor::EngineStatus;
 
 #[tauri::command]
-pub async fn get_bootstrap_info(state: State<'_, AppState>) -> AppResult<BootstrapInfo> {
-    ops::get_bootstrap_info(&state).await
+pub async fn get_bootstrap_info(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<BootstrapInfo> {
+    let info = ops::get_bootstrap_info(&state).await?;
+    // A report is produced only when the embedded frontend reaches the IPC bridge.
+    // Never serialize BootstrapInfo itself: it contains media and MCP credentials.
+    if crate::kit_smoke() {
+        let kit = ops::get_kit_status(&state).await?;
+        let report = serde_json::json!({
+            "frontend": true,
+            "doctor": &info.doctor,
+            "kit": kit,
+        });
+        std::fs::write(
+            state.paths.logs_dir.join("kit-smoke.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        app.exit(0);
+    }
+    Ok(info)
 }
 #[tauri::command]
 pub async fn run_doctor(state: State<'_, AppState>) -> AppResult<DoctorReport> {

@@ -16,6 +16,11 @@ pub mod tela;
 pub mod web;
 
 #[cfg(feature = "desktop")]
+pub(crate) fn kit_smoke() -> bool {
+    std::env::args_os().any(|arg| arg == "--kit-smoke")
+}
+
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use std::sync::Arc;
@@ -43,6 +48,14 @@ pub fn run() {
     let mcp_for_exit: Arc<RwLock<Option<Arc<McpService>>>> = Arc::new(RwLock::new(None));
     let mcp_holder_setup = mcp_for_exit.clone();
 
+    let mut context = tauri::generate_context!();
+    if kit_smoke() {
+        for window in &mut context.config_mut().app.windows {
+            window.visible = false;
+            window.focus = false;
+            window.skip_taskbar = true;
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -61,7 +74,15 @@ pub fn run() {
                 tasks: Arc::new(McpTaskRegistry::new()),
             };
             let mcp_service = Arc::new(McpService::new(mcp_ctx));
-            tauri::async_runtime::block_on(mcp_service.apply_on_startup());
+            if kit_smoke() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    handle.exit(2);
+                });
+            } else {
+                tauri::async_runtime::block_on(mcp_service.apply_on_startup());
+            }
             tauri::async_runtime::block_on(async {
                 *mcp_holder_setup.write().await = Some(mcp_service.clone());
             });
@@ -155,7 +176,7 @@ pub fn run() {
             commands::launch_legacy_desktop,
             commands::optimize_prompt,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building TELA Studio")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {
