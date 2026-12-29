@@ -23,6 +23,14 @@ export function kitModels(inv: ModelInventory) {
   return { video, h3, ideogram }
 }
 
+// The engine's videoReady covers the H3 video stack only. A complete
+// standalone image stack can be used without installing any video weights.
+export function creationModelState(inv: ModelInventory) {
+  if (inv.videoReady) return 'video'
+  const files = kitModels(inv)
+  return !files.ideogram.length || !files.h3.length ? 'image' : 'missing'
+}
+
 export function imageChoice(
   models: ReturnType<typeof kitModels>,
   requested: 'auto' | 'ideogram' | 'h3_image',

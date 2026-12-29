@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useState } from 'react'
 import { Cpu, Power, RefreshCw, Zap } from 'lucide-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -91,7 +92,7 @@ export const VramGaugePill: React.FC = () => {
 
         <Separator />
 
-        {doctor && !doctor.inventory.videoReady ? (
+        {gpu.state === 'missing' ? (
           <Button
             variant="accent"
             size="default"

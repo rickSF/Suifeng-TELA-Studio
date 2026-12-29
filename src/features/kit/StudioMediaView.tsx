@@ -352,7 +352,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                 {mode === 'clone'
                   ? '使用本人或已获授权的清晰单人录音，最多取前 30 秒。'
                   : mode === 'mv'
-                    ? '选择 1 秒至 10 分钟的音频，也可以直接使用配音结果。'
+                    ? '选择 1 秒至 10 分钟的歌曲或配乐，生成的 MV 会保留原声。做旁白短片时也可选用配音。'
                     : '从音频或视频的第一条音轨提取人声，保存识别文本和可用字幕。'}
               </p>
               <div className="flex flex-wrap gap-2">

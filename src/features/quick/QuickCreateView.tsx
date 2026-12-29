@@ -251,7 +251,9 @@ export const QuickCreateView: React.FC = () => {
       ? initialUrlRoute.quickTab
       : savedDraft.tab === 'video' || savedDraft.tab === 'image' || savedDraft.tab === 'upscale'
         ? savedDraft.tab
-        : 'video'
+        : doctor && !doctor.inventory.videoReady && (hasH3Image || hasIdeogram)
+          ? 'image'
+          : 'video'
   const initialUpMode: 'image' | 'video' =
     initialUrlRoute.viewMode === 'home' &&
     initialUrlRoute.homeSection === 'quick' &&
@@ -863,7 +865,7 @@ export const QuickCreateView: React.FC = () => {
 
   const ensureReady = () => {
     if (doctor && !doctor.inventory.videoReady) {
-      pushToast('error', '请先在「模型中心」安装或关联核心模型权重')
+      pushToast('error', '视频模型尚未齐全，请在「模型中心」查看核心视频方案')
       setHomeSection('models')
       return false
     }

@@ -127,7 +127,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
       key: 'models',
       label: '模型中心',
       icon: <IconBox className="size-5" />,
-      warn: Boolean(doctor && !doctor.inventory.videoReady)
+      warn: gpu.state === 'missing'
     },
     {
       key: 'settings',
@@ -281,14 +281,14 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
               </div>
             )}
 
-            {doctor && !doctor.inventory.videoReady ? (
+            {gpu.state === 'missing' ? (
               <Button
                 variant="accent"
                 size="sm"
                 className="w-full mt-0.5"
                 onClick={() => setHomeSection('models')}
               >
-                配置核心模型
+                按用途选择模型
               </Button>
             ) : (
               paths?.outputsDir && (

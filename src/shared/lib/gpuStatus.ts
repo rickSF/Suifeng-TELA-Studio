@@ -1,7 +1,9 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { creationModelState } from '@/features/kit/models'
 import type { DoctorReport, EngineStatus, JobProgressEvent } from '@/shared/types/director'
 
 export interface GpuDisplayState {
-  state: 'busy' | 'ready' | 'standby' | 'missing'
+  state: 'busy' | 'ready' | 'standby' | 'image' | 'missing'
   isBusy: boolean
   label: string
   shortLabel: string
@@ -77,14 +79,16 @@ export function resolveGpuDisplayState(
   }
 
   if (doctor && !doctor.inventory.videoReady) {
+    const mode = creationModelState(doctor.inventory)
+    const imageOnly = mode === 'image'
     return {
-      state: 'missing',
+      state: imageOnly ? 'image' : 'missing',
       isBusy: false,
-      label: '缺模型',
-      shortLabel: '缺模型',
-      badgeVariant: 'destructive',
-      dotClass: 'bg-rose-500',
-      subLabel: '缺少核心模型权重',
+      label: imageOnly ? '生图模型齐全' : '缺模型',
+      shortLabel: imageOnly ? '生图模型齐全' : '缺模型',
+      badgeVariant: imageOnly ? 'success' : 'destructive',
+      dotClass: imageOnly ? 'bg-emerald-500' : 'bg-rose-500',
+      subLabel: imageOnly ? '仅在制作视频时才需补齐视频模型' : '请选择要使用的图片或视频模型',
       currentTask: null,
       totalMb,
       usedMb,

@@ -55,7 +55,7 @@ const FALLBACK_TUTORIALS: KitTutorial[] = [
 ]
 
 export function MissingModelsBanner() {
-  const inModels = useStudioStore((s) => s.viewMode === 'home' && (s.homeSection === 'models' || s.homeSection === 'audio' || s.homeSection === 'mv'))
+  const onProjects = useStudioStore((s) => s.viewMode === 'home' && s.homeSection === 'projects')
   const goHome = useStudioStore((s) => s.goHome)
   const doctor = useStudioStore((s) => s.doctor)
   const refreshDoctor = useStudioStore((s) => s.refreshDoctor)
@@ -86,7 +86,8 @@ export function MissingModelsBanner() {
   }, [doctor])
   const missing = [...new Set(groups.flatMap(g => g.files))]
   const shown = groups.find(g => g.name === filter)?.files ?? missing
-  if (hidden || inModels || !doctor || !missing.length) return null
+  // The startup guide must not cover creation controls or interrupt a working setup.
+  if (hidden || !onProjects || !doctor || !missing.length || groups.some(g => !g.files.length)) return null
 
   const handleRefresh = async () => {
     setBusy(true)

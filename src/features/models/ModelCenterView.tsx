@@ -39,7 +39,7 @@ import {
   DialogTitle
 } from '@/components/ui/dialog'
 import { DEFAULT_QUARK } from '@/features/kit/KitUi'
-import { kitModels } from '@/features/kit/models'
+import { creationModelState, kitModels } from '@/features/kit/models'
 import { BRAND_CONFIG } from '@/shared/constants/brand'
 import { ServerFolderDialog } from '@/components/studio/ServerFolderDialog'
 import { formatBytes } from '@/shared/lib/directorHelpers'
@@ -237,6 +237,8 @@ export const ModelCenterView: React.FC = () => {
     })
   }, [modelPacks, filter, onlyMissing, search])
 
+  const imageOnly = doctor && creationModelState(doctor.inventory) === 'image'
+  const imageReady = imageOnly && doctor.gpuSupported && doctor.hasFfmpeg && doctor.hasTelaBin
   const readinessItems = useMemo(() => {
     const inv = doctor?.inventory
     const missing = inv && kitModels(inv)
@@ -339,8 +341,8 @@ export const ModelCenterView: React.FC = () => {
                   </div>
                 </div>
                 {doctor && (
-                  <Badge variant={doctor.ok ? 'success' : 'warning'} className="shrink-0">
-                    {doctor.ok ? '就绪' : '待补齐'}
+                  <Badge variant={doctor.ok || imageReady ? 'success' : 'warning'} className="shrink-0">
+                    {doctor.ok ? '就绪' : imageReady ? '生图就绪' : '待补齐'}
                   </Badge>
                 )}
               </div>
