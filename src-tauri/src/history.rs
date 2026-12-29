@@ -251,11 +251,34 @@ pub fn source_label_for(source: &str) -> &'static str {
     }
 }
 
+// A quick output or take may already exist when the first ledger entry is written.
+// Prefer the detailed record over a synthetic backfill. Never merge by prompt or time.
+fn remove_shadow_backfills(items: &mut Vec<GenerationRecord>) {
+    let is_backfill = |r: &GenerationRecord| {
+        r.extra_params.get("backfilled").and_then(Value::as_bool) == Some(true)
+    };
+    let key = |r: &GenerationRecord| {
+        let path = r.output_rel_path.as_deref()?.trim().replace('\\', "/");
+        if r.status != "succeeded" || path.is_empty() {
+            return None;
+        }
+        if let Some(id) = r.quick_item_id.as_deref().filter(|id| !id.is_empty()) {
+            return Some((None, id.to_owned(), path));
+        }
+        let project = r.project_id.as_ref()?;
+        let take = r.take_id.as_ref().filter(|id| !id.is_empty())?;
+        Some((Some(project.clone()), take.clone(), path))
+    };
+    let originals: HashSet<_> = items.iter().filter(|r| !is_backfill(r)).filter_map(key).collect();
+    items.retain(|r| !is_backfill(r) || !key(r).is_some_and(|k| originals.contains(&k)));
+}
+
 fn load_or_seed_records(paths: &AppPaths) -> AppResult<Vec<GenerationRecord>> {
     let p = history_file_path(paths);
     if p.is_file() {
         let raw = fs::read_to_string(&p)?;
-        let mut items: Vec<GenerationRecord> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut items: Vec<GenerationRecord> = serde_json::from_str(&raw)?;
+        remove_shadow_backfills(&mut items);
         items.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
         return Ok(items);
     }
@@ -531,9 +554,10 @@ pub fn record_generation(
             });
     }
 
-    let mut items = load_or_seed_records(paths).unwrap_or_default();
+    let mut items = load_or_seed_records(paths)?;
     items.retain(|x| x.id != record.id);
     items.insert(0, record.clone());
+    remove_shadow_backfills(&mut items);
     items.truncate(MAX_HISTORY_RECORDS);
     save_records(paths, &items)?;
 
@@ -788,6 +812,42 @@ mod tests {
         };
         paths.ensure_dirs().unwrap();
         paths
+    }
+
+    #[test]
+    fn first_quick_output_is_not_duplicated_by_backfill() {
+        let paths = temp_paths("first_quick");
+        let rel = "outputs/quick/videos/qk_test.mp4";
+        let out = paths.resolve_safe_rel_path(rel).unwrap();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, b"video").unwrap();
+        fs::write(paths.outputs_dir.join("quick/history.json"), json!([{
+            "id": "qk_test", "kind": "video", "prompt": "same", "relPath": rel, "createdAt": 3000
+        }]).to_string()).unwrap();
+        let mut r = GenerationRecord::new("quick_lab", "video", "t2v", "succeeded", 1000, 2000, "same");
+        r.output_rel_path = Some(rel.into());
+        r.quick_item_id = Some("qk_test".into());
+        r.sampler = Some("lcm".into());
+        let saved = record_generation(None, &paths, r.clone()).unwrap();
+        let page = list_history(&paths, None).unwrap();
+        assert_eq!((page.total, page.video_count), (1, 1));
+        assert_eq!(page.items[0].id, saved.id);
+
+        // Simulate an old ledger with a newer-looking backfill and a genuine second render.
+        let mut backfill = backfill_legacy_records(&paths).pop().unwrap();
+        backfill.submitted_at = 4000;
+        backfill.output_rel_path = Some(rel.replace('/', "\\"));
+        let mut other = r.clone();
+        other.id = new_record_id();
+        other.quick_item_id = Some("qk_other".into());
+        other.output_rel_path = Some("outputs/quick/videos/qk_other.mp4".into());
+        save_records(&paths, &[backfill.clone(), other, r]).unwrap();
+        let page = list_history(&paths, None).unwrap();
+        assert_eq!((page.total, page.video_count), (2, 2));
+        assert_eq!(get_record(&paths, &saved.id).unwrap().sampler.as_deref(), Some("lcm"));
+        assert!(!delete_record(None, &paths, &backfill.id, true).unwrap());
+        assert_eq!(fs::read(&out).unwrap(), b"video");
+        fs::remove_dir_all(&paths.root_dir).unwrap();
     }
 
     #[test]

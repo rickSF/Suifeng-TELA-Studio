@@ -356,33 +356,54 @@ pub async fn open_path_in_os(path: String) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn reveal_path_in_os(path: String) -> AppResult<()> {
-    let p = PathBuf::from(path.trim());
-    if !p.exists() {
+fn reveal_target(path: PathBuf) -> AppResult<PathBuf> {
+    if !path.exists() {
         return Err(AppError::msg("目标文件不存在"));
     }
-    #[cfg(windows)]
+    // Use native separators even for history paths stored as outputs/quick/...
+    Ok(std::path::absolute(path)?.components().collect())
+}
+
+fn reveal_file(path: PathBuf) -> AppResult<()> {
+    let target = reveal_target(path)?;
+    #[cfg(all(windows, feature = "desktop"))]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", p.display()))
-            .spawn()
-            .map_err(|e| AppError::msg(format!("定位文件失败: {e}")))?;
+        // The opener calls SHOpenFolderAndSelectItems without parsing /select, arguments.
+        if tauri_plugin_opener::reveal_item_in_dir(&target).is_err() {
+            let dir = target.parent().ok_or_else(|| AppError::msg("找不到所在文件夹"))?;
+            std::process::Command::new("explorer.exe")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| AppError::msg(format!("打开所在文件夹失败: {e}")))?;
+        }
     }
+    #[cfg(not(all(windows, feature = "desktop")))]
+    let _ = target;
     Ok(())
+}
+
+pub async fn reveal_path_in_os(path: String) -> AppResult<()> {
+    reveal_file(PathBuf::from(path.trim()))
 }
 
 pub async fn reveal_project_file(state: &AppState, rel_path: String) -> AppResult<()> {
-    let abs = state.paths.resolve_safe_rel_path(&rel_path)?;
-    if !abs.exists() {
-        return Err(AppError::msg("目标文件不存在"));
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", abs.display()))
-            .spawn()
-            .map_err(|e| AppError::msg(format!("定位文件失败: {e}")))?;
-    }
-    Ok(())
+    reveal_file(state.paths.resolve_safe_rel_path(&rel_path)?)
 }
 
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_output_separators_and_spaces_resolve_to_native_file() {
+        let base = std::env::temp_dir().join(format!("随风, Studio {}", uuid::Uuid::new_v4()));
+        let videos = base.join("outputs").join("quick").join("videos");
+        std::fs::create_dir_all(&videos).unwrap();
+        let file = videos.join("qk_test.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        let found = reveal_target(base.join("outputs/quick/videos/qk_test.mp4")).unwrap();
+        assert_eq!(found.as_os_str(), file.as_os_str());
+        assert!(reveal_target(videos.join("absent.mp4")).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
