@@ -15,6 +15,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { useStudioStore } from '@/stores/useStudioStore'
 import {
+  buildMediaUrl,
+  type ImageRole,
   copyTextToClipboard,
   telaApi,
   type KitStatus,
@@ -317,6 +319,23 @@ export function TutorialsModal({
   )
 }
 
+const imageRoles = {
+  person: '人物外观',
+  scene: '场景',
+  action: '动作姿态',
+  object: '物品'
+} as const
+
+// Recover previous choices from an applied H3 prompt, including saved projects.
+function previousRole(prompt: string, slot: number): ImageRole | undefined {
+  const definition = prompt.split('\n').find(line =>
+    line.startsWith('<Subject ') && line.includes(`from <Picture ${slot}>, used for`))
+  if (definition?.includes('is the setting ')) return 'scene'
+  if (definition?.includes('is the movement guide ')) return 'action'
+  if (definition?.includes('is the object ')) return 'object'
+  if (definition?.includes('is the performer ')) return 'person'
+}
+
 export function PromptOptimizeButton({
   value,
   onChange,
@@ -330,7 +349,12 @@ export function PromptOptimizeButton({
 }) {
   const isVideo = kind === 'video'
   const [guides, setGuides] = useState(false)
-  const numImages = Number(!!video?.first) + Number(!!video?.last) + (video?.refs.filter((a) => a.kind === 'image').length ?? 0)
+  const pictures = video?.refs.filter(a => a.kind === 'image') ?? []
+  const [roles, setRoles] = useState<Record<string, ImageRole | ''>>({})
+  const pictureKey = (a: VideoPromptContext['refs'][number]) => `${a.slot}:${a.path}`
+  const selectedRole = (a: VideoPromptContext['refs'][number]) =>
+    roles[pictureKey(a)] ?? a.role ?? previousRole(value, a.slot) ?? ''
+  const numImages = Number(!!video?.first) + Number(!!video?.last) + pictures.length
   const h3mode = video?.refs.length ? 'Ref2VA' : video?.first ? (video.last ? 'FL2VA' : 'I2VA') : video?.last ? 'L2VA' : 'T2VA'
   const [open, setOpen] = useState(false)
   const [action, setAction] = useState<'expand' | 'polish' | 'translate'>('expand')
@@ -364,7 +388,10 @@ export function PromptOptimizeButton({
       const resp = await telaApi.optimizePrompt({
         prompt: value.trim(),
         action,
-        video,
+        video: video && {
+          ...video,
+          refs: video.refs.map(a => a.kind === 'image' ? { ...a, role: selectedRole(a) || undefined } : a)
+        },
         language: isVideo || action === 'translate' ? 'en' : language,
         kind
       })
@@ -443,7 +470,38 @@ export function PromptOptimizeButton({
                     <strong className="text-foreground">
                       {guides ? 'h3-prompt-writing' : '内置 H3 规则'} · {h3mode === 'Ref2VA' ? '全能参考六段式' : '基础三段式'}
                     </strong>
-                    <p>{numImages ? `本机将读取 ${numImages} 张图片，按图保留人物与服装。` : '未选参考图。'}英文描述，保留对白和画面文字的原语言。</p>
+                    {pictures.length > 0 ? (
+                      <>
+                        <p className="mt-1">人物图只取长相、发型和服装。场景和动作按提示词，也可为其他图片指定用途。</p>
+                        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                          {pictures.map(a => (
+                            <label key={pictureKey(a)} className="flex items-center gap-2 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface)] p-1.5 text-foreground">
+                              {a.path && <img src={buildMediaUrl(a.path)} alt="" className="size-10 rounded-md object-contain" />}
+                              <span className="font-medium">图 {a.slot}</span>
+                              <select
+                                aria-label={`图 ${a.slot} 参考用途`}
+                                disabled={busy}
+                                className="ml-auto rounded-md bg-[var(--studio-surface-2)] px-2 py-1.5"
+                                value={selectedRole(a)}
+                                onChange={e => {
+                                  const role = e.target.value as ImageRole | ''
+                                  setRoles(prev => ({ ...prev, [pictureKey(a)]: role }))
+                                  setResult('')
+                                  setMeta('')
+                                  setError('')
+                                  setCopied(false)
+                                }}
+                              >
+                                <option value="">自动识别</option>
+                                {Object.entries(imageRoles).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                              </select>
+                            </label>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <p>{numImages ? '首尾帧保留完整构图。只参考人物时请选择「全能参考」。' : '未选参考图。'}英文描述，保留对白和画面文字的原语言。</p>
+                    )}
                     {video?.refs.some((a) => a.kind !== 'image') && <p>视频和音频仅保留引用编号，不做内容识别。</p>}
                   </div>
                 )}

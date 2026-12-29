@@ -72,6 +72,8 @@ export interface MvRequest {
   idea: string
   title: string
   reference?: string
+  sceneReference?: string
+  actionReference?: string
   layout: '16:9' | '9:16' | '1:1'
   pace: number
 }
@@ -84,12 +86,14 @@ export interface StudioMediaResult {
   text: string
 }
 
+export type ImageRole = 'person' | 'scene' | 'action' | 'object'
+
 export interface VideoPromptContext {
   durationSec: number
   fps: number
   first?: string | null
   last?: string | null
-  refs: { kind: 'image' | 'audio' | 'video'; slot: number; path?: string }[]
+  refs: { kind: 'image' | 'audio' | 'video'; slot: number; path?: string; role?: ImageRole }[]
   common?: string
   mv?: boolean
   muted?: boolean

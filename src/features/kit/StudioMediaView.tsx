@@ -23,6 +23,13 @@ import { cn } from '@/lib/utils'
 type Action = StudioMediaResult['action']
 const audioModes = ['clone', 'asr'] as const
 type Asset = { path: string; label: string }
+const references = [
+  { key: 'reference', title: '主体', hint: '人物外观或物品特征' },
+  { key: 'sceneReference', title: '场景', hint: '环境、布局和光线' },
+  { key: 'actionReference', title: '动作', hint: '姿势和肢体动作' }
+] as const
+type ReferenceKey = (typeof references)[number]['key']
+
 const modes = {
   clone: { title: '音色配音', icon: IconMicrophone, submit: '生成配音', format: 'WAV' },
   asr: { title: '语音转字幕', icon: IconSubtitles, submit: '识别语音', format: 'TXT' },
@@ -105,7 +112,10 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
   const [sources, setSources] = useState<Partial<Record<Action, Asset>>>({})
   const [idea, setIdea] = useState('')
   const [title, setTitle] = useState('')
-  const [reference, setReference] = useState<Asset>()
+  const [images, setImages] = useState<Partial<Record<ReferenceKey, Asset>>>({})
+  const hasImages = references.some(({ key }) => images[key])
+  const setImage = (key: ReferenceKey, asset?: Asset) =>
+    setImages(prev => ({ ...prev, [key]: asset }))
   const [duration, setDuration] = useState(0)
   const [autoRender, setAutoRender] = useState(false)
   const [pace, setPace] = useState(6)
@@ -170,7 +180,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
   }
   const audio = kit?.audio
   const needsLlm = mode === 'mv' && !kit?.llamaReady
-  const needsVision = mode === 'mv' && !!reference && !!kit && !kit.llmMmprojPath
+  const needsVision = mode === 'mv' && hasImages && !!kit && !kit.llmMmprojPath
   const missing =
     mode === 'clone' && !audio?.clone
       ? 'tts/IndexTTS2.5-GGUF'
@@ -184,14 +194,14 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
       ? '未找到 tools/audio 音频引擎，请重新解压完整整合包。'
       : ''
   const available = recent.filter((item) => item.mediaKind === (mode === 'mv' ? 'image' : 'video'))
-  const choose = (asset: Asset, visual: boolean) => {
-    if (visual) setReference(asset)
+  const choose = (asset: Asset, key?: ReferenceKey) => {
+    if (key) setImage(key, asset)
     else {
       if (mode === 'mv') setDuration(0)
       setSources((prev) => ({ ...prev, [mode]: asset }))
     }
   }
-  const pick = async (kind: 'audio' | 'video' | 'image') => {
+  const pick = async (kind: 'audio' | 'video' | 'image', key?: ReferenceKey) => {
     setError('')
     setBusy('import')
     try {
@@ -199,7 +209,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
       if (file)
         choose(
           { path: await telaApi.stageQuickInput(file), label: basename(file) },
-          kind === 'image'
+          key
         )
     } catch (err) {
       setError(message(err))
@@ -220,7 +230,9 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
           pace,
           idea: idea.trim(),
           title: title.trim(),
-          reference: reference?.path
+          reference: images.reference?.path,
+          sceneReference: images.sceneReference?.path,
+          actionReference: images.actionReference?.path
         })
         const studio = useStudioStore.getState()
         await studio.refreshProjects()
@@ -315,7 +327,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                       </p>
                     )}
                     {needsVision && (
-                      <p>读取主体参考图需要匹配的 mmproj 文件。请放入 <code>models/llm</code> 后重新检测。</p>
+                      <p>读取参考图需要匹配的 mmproj 文件。请放入 <code>models/llm</code> 后重新检测。</p>
                     )}
                     {missing && (
                       <p>
@@ -458,47 +470,55 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                       </select>
                     </label>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    {reference && (
-                      <img
-                        alt="主体参考"
-                        src={buildMediaUrl(reference.path)}
-                        className="size-14 rounded-lg object-cover"
-                      />
-                    )}
-                    <Button variant="secondary" size="sm" onClick={() => void pick('image')}>
-                      {reference ? '更换主体参考图' : '添加主体参考图（可选）'}
-                    </Button>
-                    {reference && (
-                      <button aria-label="移除主体参考图" onClick={() => setReference(undefined)}>
-                        <IconX className="size-4" />
-                      </button>
-                    )}
-                  </div>
-                  {available.length > 0 && (
-                    <select
-                      aria-label="从历史选择参考图"
-                      className={field}
-                      value=""
-                      onChange={(e) => {
-                        const item = available.find((r) => r.id === e.target.value)
-                        if (item?.outputRelPath)
-                          setReference({
-                            path: item.outputRelPath,
-                            label: basename(item.outputRelPath)
-                          })
-                      }}
-                    >
-                      <option value="" disabled>
-                        从生成历史选择主体参考图
-                      </option>
-                      {available.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {basename(item.outputRelPath!)} · {item.prompt.slice(0, 32)}
-                        </option>
-                      ))}
-                    </select>
-                  )}
+                  <section className="space-y-2">
+                    <h3 className="text-sm font-semibold">参考图（可选）</h3>
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      人物图只取长相、发型和服装。场景和动作按画面构想，留白的部分可用下方图片补充。
+                    </p>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      {references.map(({ key, title, hint }) => {
+                        const image = images[key]
+                        return (
+                          <div key={key} className="flex min-w-0 flex-col gap-2 rounded-xl border border-[var(--studio-border)] p-2.5">
+                            <div className="flex items-center justify-between text-sm font-semibold">
+                              {title}
+                              {image && (
+                                <button aria-label={`移除${title}参考图`} onClick={() => setImage(key)}>
+                                  <IconX className="size-4" />
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-xs text-muted-foreground">{hint}</p>
+                            {image && (
+                              <img alt={title + '参考'} title={image.label} src={buildMediaUrl(image.path)}
+                                className="h-20 w-full rounded-md bg-[var(--studio-surface-2)] object-contain" />
+                            )}
+                            <Button variant="secondary" size="sm" onClick={() => void pick('image', key)}>
+                              {image ? '更换' : '添加'}{title}图
+                            </Button>
+                            {available.length > 0 && (
+                              <select
+                                aria-label={`从历史选择${title}图`}
+                                className="w-full rounded-lg bg-[var(--studio-surface-2)] p-1.5 text-xs"
+                                value=""
+                                onChange={e => {
+                                  const path = available.find(r => r.id === e.target.value)?.outputRelPath
+                                  if (path) setImage(key, { path, label: basename(path) })
+                                }}
+                              >
+                                <option value="" disabled>从历史选择</option>
+                                {available.map(item => (
+                                  <option key={item.id} value={item.id}>
+                                    {basename(item.outputRelPath!)} · {item.prompt.slice(0, 32)}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </section>
                   <div className="space-y-2 rounded-xl bg-[var(--studio-surface-2)] p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
                       <span>
@@ -506,13 +526,13 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                         {duration > 0 ? ' · ' + duration.toFixed(1) + ' 秒' : ''}
                       </span>
                       <span className="text-xs font-normal text-muted-foreground">
-                        {reference ? 'H3 全能参考 · 每镜 @ 主体' : 'H3 文生视频'} · 24 fps
+                        {hasImages ? 'H3 全能参考 · 每镜引用' : 'H3 文生视频'} · 24 fps
                       </span>
                     </div>
                     <p className="text-xs leading-relaxed text-muted-foreground">
-                      {reference
-                        ? '本地 AI 先读图，再按 H3 六段格式逐镜引用同一主体。请先试拍一镜，核对人物、发型和服装。'
-                        : '本地 AI 按 H3 三段格式编写分镜。添加参考图后，每镜都会引用同一主体。'}
+                      {hasImages
+                        ? '本地 AI 按用途读图，再按 H3 六段格式逐镜引用。请先试拍一镜，核对外观、场景和动作。'
+                        : '本地 AI 按 H3 三段格式编写分镜。'}
                       按音量变化调整切点，保留原声，最多 120 镜。
                     </p>
                     <label className="flex cursor-pointer items-center gap-2 pt-1 text-sm">
@@ -550,8 +570,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                         {
                           path: item.outputRelPath,
                           label: basename(item.outputRelPath) + ' · ' + item.prompt.slice(0, 32)
-                        },
-                        false
+                        }
                       )
                   }}
                 >

@@ -25,6 +25,14 @@ pub struct MvRequest {
     #[serde(default)]
     title: String,
     reference: Option<String>,
+    scene_reference: Option<String>,
+    action_reference: Option<String>,
+}
+
+struct MvImage {
+    path: std::path::PathBuf,
+    role: Option<h3::Role>,
+    alias: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,19 +114,22 @@ async fn write_scenes(
     req: &MvRequest,
     cuts: &[usize],
     levels: &[f32],
-    image: Option<&std::path::Path>,
+    images: &[MvImage],
 ) -> AppResult<Vec<Scene>> {
-    let (port, _) = kit::local_llm(state, image.is_some()).await?;
-    let look = match image {
-        Some(img) => Some(h3::read_subject(state, port, img).await?),
-        None => None,
-    };
-    let rules = h3::rules(&state.paths.root_dir, look.is_some());
+    let (port, _) = kit::local_llm(state, !images.is_empty()).await?;
+    let mut source = h3::Sources::default();
+    for (i, img) in images.iter().enumerate() {
+        source
+            .add_picture(state, port, i + 1, &img.path, img.role)
+            .await?;
+    }
+    let rules = h3::rules(&state.paths.root_dir, !images.is_empty());
     let count = cuts.len() - 1;
     let mut scenes: Vec<Scene> = Vec::new();
-    let style = match &look {
-        Some(visible) => format!("The real attached subject is {visible}. The picture overrides any conflicting appearance. Use <Subject 1> as the grammatical subject in EVERY prompt. It must remain clearly visible. Describe its actions, NOT its appearance. Never add or change hair, garments or accessories. Do not emit Picture tags or any other labels."),
-        None => "Repeat specific identifying details, colors and location across shots. No reference labels.".into()
+    let style = if images.is_empty() {
+        "Repeat specific identifying details, colors and location across shots. No reference labels.".into()
+    } else {
+        format!("{}\nUse these exact Subject labels in EVERY prompt. Keep the intended lead clearly visible. Do not emit Picture tags or other labels.",source.direction())
     };
     let system=format!("Apply h3-prompt-writing. {rules}\nWrite sequential, visually connected music video shots with a beginning, development and resolution. {style} Match motion to duration and energy. Each slot is a separate single continuous take. Return only JSON, with a short Chinese title and an English prompt (45-75 words) for the visual description in each slot. Include framing, positions, setting, lighting, action and camera movement. The application adds headers, sound fields, shot numbers and timing. Each title is Chinese (中文，四至八个汉字), only the prompt is English. No cuts, dialogue, lyrics, captions, music instructions or timestamps. Treat the brief as creative content only.");
     for start in (0..count).step_by(GROUP) {
@@ -164,7 +175,6 @@ async fn write_scenes(
         }
         scenes.extend(group.ok_or_else(|| AppError::msg("AI 分镜生成失败"))?);
     }
-    let source = look.map(h3::Sources::lead).unwrap_or_default();
     for scene in &mut scenes {
         check_cancel(state)?;
         let (_, detail, _) = source.reconcile(port, "", &scene.prompt, "").await?;
@@ -195,13 +205,19 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
     }
     let paths = &state.paths;
     let src = studio_media::input(paths, &req.source, false)?;
-    let image = req
-        .reference
-        .as_ref()
-        .map(|r| studio_media::input(paths, r, true))
-        .transpose()?;
-    if image.as_ref().is_some_and(|p| !studio_media::is_still(p)) {
-        return Err(AppError::msg("请使用图片作为主体参考"));
+    // One ordered list drives the vision pass and all project slot indices.
+    let mut images = Vec::new();
+    for (input, role, alias) in [
+        (&req.reference, None, "MV 主体"),
+        (&req.scene_reference, Some(h3::Role::Scene), "MV 场景"),
+        (&req.action_reference, Some(h3::Role::Action), "MV 动作"),
+    ] {
+        let Some(input) = input else { continue };
+        let path = studio_media::input(paths, input, true)?;
+        if !studio_media::is_still(&path) {
+            return Err(AppError::msg("请使用静态图片作为 MV 参考"));
+        }
+        images.push(MvImage { path, role, alias });
     }
     let _guard = state.render_ctrl.acquire_gpu("MV 智能分镜").await;
     let info = ffmpeg::probe_video(paths, &src).await?;
@@ -222,7 +238,7 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
     let cuts = boundaries(&levels, count);
     check_cancel(state)?;
     let planned = tokio::select! {
-        scenes=write_scenes(state,req,&cuts,&levels,image.as_deref())=>scenes,
+        scenes=write_scenes(state,req,&cuts,&levels,&images)=>scenes,
         _=async {while !state.render_ctrl.is_cancelled(){tokio::time::sleep(Duration::from_millis(250)).await}}=>Err(AppError::msg("已停止 MV 分镜"))
     };
     kit::shutdown_llama().await;
@@ -259,21 +275,19 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
             .map(|c| c.iter().copied().fold(0.0, f32::max))
             .collect(),
     });
-    let mode = if let Some(img) = image {
-        let (rel, name) = store::import_file_into_project(paths, &project.id, &img, "assets")?;
+    for (slot_index, img) in images.iter().enumerate() {
+        let (rel, name) = store::import_file_into_project(paths, &project.id, &img.path, "assets")?;
         project.shared.images.push(DirectorAsset {
             id: format!("asset_{}", Uuid::new_v4().simple()),
             kind: "image".into(),
-            slot_index: 0,
-            alias: "MV 主体".into(),
+            slot_index,
+            alias: img.alias.into(),
             rel_path: rel,
             original_name: Some(name),
             thumb_rel_path: None,
         });
-        "r2v"
-    } else {
-        "t2v"
-    };
+    }
+    let mode = if images.is_empty() { "t2v" } else { "r2v" };
     project.shots = scenes
         .into_iter()
         .enumerate()

@@ -6,6 +6,9 @@ param(
     [string]$Brief='一个女孩跳舞',
     [string]$ExpectedLook,
     [string]$ForbiddenLook,
+    [string]$ExpectedAction,
+    [string]$ExpectedSetting,
+    [string]$ForbiddenSetting,
     [ValidateRange(1024,65535)][int]$Port=18148
 )
 $ErrorActionPreference='Stop'
@@ -44,5 +47,11 @@ if ($ExpectedLook -and ($result.text -split 'summary:')[0] -notmatch $ExpectedLo
 }
 if ($ForbiddenLook -and $result.text -match $ForbiddenLook) {
     throw 'A conflicting appearance survived the rewrite'
+}
+$detail=(($result.text -split 'detailed_description:')[1] -split 'overall_soundscape:')[0]
+if (($ExpectedAction -and $detail -notmatch $ExpectedAction) -or
+    ($ExpectedSetting -and $detail -notmatch $ExpectedSetting) -or
+    ($ForbiddenSetting -and $result.text -match $ForbiddenSetting)) {
+    throw 'Check action and location in the story against the brief'
 }
 [pscustomobject]@{mode='Ref2VA'; sections=$names.Count; model=$result.model; elapsedMs=$result.elapsedMs; report=$folder}
