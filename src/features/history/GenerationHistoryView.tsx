@@ -397,6 +397,7 @@ export const GenerationHistoryView: React.FC = () => {
               <SelectGroup>
                 <SelectItem value="all">全部来源</SelectItem>
                 <SelectItem value="quick_lab">快速创作</SelectItem>
+                <SelectItem value="cloud">云端取回</SelectItem>
                 <SelectItem value="studio_media">配音与 MV</SelectItem>
                 <SelectItem value="director">导演台项目</SelectItem>
                 <SelectItem value="director_shot">导演台分镜</SelectItem>

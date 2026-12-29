@@ -1,3 +1,4 @@
+import { isCloud } from '@/shared/lib/compute'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useRef, useState } from 'react'
 import {
@@ -575,7 +576,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
               sectionRefs.current.mcp = el
             }}
           >
-            <McpSettingsSection />
+            {isCloud() ? <p className="text-sm text-muted-foreground">云端算力连接期间不开放 MCP 管理。</p> : <McpSettingsSection />}
           </section>
 
           {/* 4. 存储与目录 */}

@@ -1,3 +1,5 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 import { kitModels } from './models'
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -103,7 +105,7 @@ export function MissingModelsBanner() {
   }
 
   return (
-    <div className="pointer-events-none fixed left-1/2 top-16 z-[90] w-[min(920px,calc(100vw-32px))] -translate-x-1/2">
+    <div className="pointer-events-none fixed left-1/2 top-16 z-40 w-[min(920px,calc(100vw-32px))] -translate-x-1/2">
       <div className="pointer-events-auto flex flex-col gap-2 rounded-2xl border border-amber-500/40 bg-[var(--studio-surface)] px-4 py-3 text-[13px] shadow-lg backdrop-blur-md">
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-start gap-2.5">
@@ -152,12 +154,13 @@ export function MissingModelsBanner() {
           <Button size="xs" variant="secondary" onClick={() => void goHome('models')}>
             其他下载源
           </Button>
+          <ComputeButton invite />
           <Button size="xs" variant="secondary" disabled={busy} onClick={() => void handleRefresh()}>
             <IconRefresh className={`size-3.5 ${busy ? 'animate-spin' : ''}`} />
             刷新模型
           </Button>
           <span className="text-[11.5px] text-muted-foreground">
-            按上面的相对路径放入整合包。已安装的模型无需重复下载。
+            请放入当前算力端的模型目录。已安装的模型无需重复下载。
           </span>
         </div>
       </div>
@@ -274,7 +277,7 @@ export function TutorialsModal({
           </div>
 
           <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-4 py-3 text-xs text-muted-foreground">
-            <div className="mb-1.5 font-semibold text-foreground">本机整合包组件状态</div>
+            <div className="mb-1.5 font-semibold text-foreground">当前工作区组件状态</div>
             {loading ? (
               <div>正在检查本地组件…</div>
             ) : (

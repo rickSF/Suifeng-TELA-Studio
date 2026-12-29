@@ -1,3 +1,4 @@
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import {
@@ -166,6 +167,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         <div data-tauri-drag-region className="h-full flex-1 min-w-4" />
 
         <div className="flex items-center gap-2 shrink-0">
+          <ComputeButton />
           <VramGaugePill />
           <WindowControls theme={theme} onToggleTheme={onToggleTheme} />
         </div>

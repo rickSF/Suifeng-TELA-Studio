@@ -8,6 +8,7 @@
 //! - `dispatch`: `/api/invoke/{cmd}` 同步/异步命令路由与宏化参数分发
 
 mod auth;
+mod compute;
 mod dispatch;
 mod files;
 mod runtime;
@@ -53,6 +54,7 @@ struct WebServerState {
     uploads_dir: PathBuf,
     sessions_file: PathBuf,
     web_password: Option<String>,
+    instance: bool,
     /// 持久化会话表：key = sha256(session_token), value = 过期 epoch 秒
     sessions: RwLock<HashMap<String, u64>>,
     tasks: RwLock<HashMap<String, WebTaskRecord>>,
@@ -79,7 +81,7 @@ pub async fn run_server() {
 
     let media_token = load_or_create_media_token(&paths.data_dir);
     let sessions_file = paths.data_dir.join("web_sessions.json");
-    let persisted_sessions = load_persisted_sessions(&sessions_file);
+
     let media_server = LocalMediaServer::from_parts(String::new(), media_token.clone());
 
     let listen_addr = resolve_listen_addr();
@@ -107,7 +109,15 @@ pub async fn run_server() {
         listen_port,
         public_url,
     ));
-    mcp_service.apply_on_startup().await;
+    let instance = std::env::var("TELA_COMPUTE_INSTANCE").as_deref() == Ok("1");
+    let local_client = !instance
+        && std::env::var("TELA_LOCAL_CLIENT").as_deref() == Ok("1")
+        && listen_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST);
+    if !instance {
+        mcp_service.apply_on_startup().await;
+    }
 
     let web_password = std::env::var("TELA_WEB_PASSWORD")
         .or_else(|_| std::env::var("TELA_WEB_TOKEN"))
@@ -115,6 +125,14 @@ pub async fn run_server() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    if instance && web_password.as_ref().is_none_or(|p| p.chars().count() < 16) {
+        panic!("Dedicated Studio instance requires a unique TELA_WEB_PASSWORD (min 16 characters)");
+    }
+    let persisted_sessions = if instance {
+        HashMap::new()
+    } else {
+        load_persisted_sessions(&sessions_file)
+    };
     let app_state = AppState {
         paths: paths.clone(),
         config,
@@ -132,6 +150,7 @@ pub async fn run_server() {
         media_token: media_token.clone(),
         uploads_dir,
         sessions_file,
+        instance,
         web_password: web_password.clone(),
         sessions: RwLock::new(persisted_sessions),
         tasks: RwLock::new(HashMap::new()),
@@ -144,7 +163,6 @@ pub async fn run_server() {
     let dist_dir = resolve_web_dist_dir(&paths.root_dir);
 
     let api_router = Router::new()
-        .route("/api/health", get(handle_health))
         .route("/api/auth/status", get(handle_auth_status))
         .route("/api/auth/login", post(handle_auth_login))
         .route("/api/auth/logout", post(handle_auth_logout))
@@ -156,16 +174,61 @@ pub async fn run_server() {
             "/api/upload",
             post(handle_upload).layer(DefaultBodyLimit::disable()),
         )
-        .route("/api/download", get(handle_download))
         .with_state(state.clone());
 
-    let mcp_router = build_cloud_mcp_router(mcp_ctx);
+    let mcp_router = if instance {
+        Router::new()
+    } else {
+        build_cloud_mcp_router(mcp_ctx)
+    };
     let media_router = LocalMediaServer::build_router_with_ffmpeg(
         paths.root_dir.clone(),
         paths.ffmpeg_bin.clone(),
         media_token,
     );
 
+    let media_router = media_router.merge(
+        Router::new()
+            .route("/api/download", get(handle_download))
+            .with_state(state.clone()),
+    );
+    let media_router = if instance {
+        media_router
+            .merge(
+                Router::new()
+                    .route("/api/health", get(handle_health))
+                    .route("/api/compute/output/{id}", get(compute::output))
+                    .route("/api/compute/project/{id}", get(compute::export_project))
+                    .route("/api/compute/project", post(compute::import_project))
+                    .with_state(state.clone()),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                compute::protect,
+            ))
+            .merge(
+                Router::new()
+                    .route("/api/compute/info", get(compute::info))
+                    .with_state(state.clone()),
+            )
+    } else {
+        media_router.merge(
+            Router::new()
+                .route("/api/health", get(handle_health))
+                .with_state(state.clone()),
+        )
+    };
+    let api_router = if local_client {
+        api_router
+            .merge(
+                Router::new()
+                    .route("/api/local-compute", post(compute::local))
+                    .with_state(state.clone()),
+            )
+            .merge(crate::compute::router(listen_addr.clone(), true))
+    } else {
+        api_router
+    };
     let index_html = dist_dir.join("index.html");
     let static_service = ServeDir::new(&dist_dir).fallback(ServeFile::new(&index_html));
 
@@ -180,7 +243,7 @@ pub async fn run_server() {
         .unwrap_or_else(|e| panic!("failed to bind WebUI server on {listen_addr}: {e}"));
 
     eprintln!(
-        "[TELA Studio WebUI] Listening on http://{listen_addr} | root={} | web={} | auth={} | mcp=/mcp",
+        "[TELA Studio WebUI] Listening on http://{listen_addr} | root={} | web={} | auth={} | compute={instance} | local_client={local_client}",
         paths.root_dir.display(),
         dist_dir.display(),
         if web_password.is_some() {

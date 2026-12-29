@@ -1,3 +1,4 @@
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import {
@@ -609,7 +610,8 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
 
       {/* 右侧：GPU/VRAM 仪表 + 批量超清 + 导出 + 批量生成主按钮 + 窗口按钮 */}
       <div className="flex items-center gap-2 shrink-0">
-        <VramGaugePill />
+        <ComputeButton />
+          <VramGaugePill />
 
         {availableUpscalers.length > 0 && (
           <Popover open={batchUpscaleOpen} onOpenChange={setBatchUpscaleOpen}>

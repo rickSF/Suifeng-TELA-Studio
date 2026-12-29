@@ -180,7 +180,7 @@ export const ModelCenterView: React.FC = () => {
       setFolderPickerOpen(true)
       return
     }
-    const dir = await telaApi.pickFolder('选择本机已有的 ComfyUI / 像素图图 models 目录')
+    const dir = await telaApi.pickFolder('选择当前已有的 ComfyUI / 像素图图 models 目录')
     if (!dir) return
     await applyLinkedComfyModels(dir)
   }
@@ -287,7 +287,7 @@ export const ModelCenterView: React.FC = () => {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">模型中心</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              优先复用本机模型。不同精度是可选方案，按需下载即可。
+              优先复用当前算力端的模型。不同精度是可选方案，按需下载即可。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -611,11 +611,11 @@ export const ModelCenterView: React.FC = () => {
                       <div className="flex flex-wrap items-center gap-2">
                         <CardTitle className="text-[16px]">{pack.title}</CardTitle>
                         <Badge variant="secondary">{pack.badge}</Badge>
-                        {pack.recommended && <Badge variant="accent">本机推荐</Badge>}
+                        {pack.recommended && <Badge variant="accent">当前推荐</Badge>}
                         {ready && (
                           <Badge variant="success">
                             <IconCircleCheck className="size-3.5" />
-                            {pack.installed ? '已安装' : '本机可用'}
+                            {pack.installed ? '已安装' : '当前可用'}
                           </Badge>
                         )}
                       </div>
@@ -803,8 +803,8 @@ export const ModelCenterView: React.FC = () => {
             <DialogTitle>选择下载方式</DialogTitle>
             <DialogDescription>
               {choice?.file?.reusableName
-                ? '本机已有可用模型，只有指定这个版本时才需要下载。'
-                : '已跳过本机可用的文件。按下方路径放入模型目录，再点「刷新扫描」。'}
+                ? '当前已有可用模型，只有指定这个版本时才需要下载。'
+                : '已跳过当前可用的文件。按下方路径放入模型目录，再点「刷新扫描」。'}
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-44 overflow-y-auto rounded-xl bg-[var(--studio-surface-2)] px-3 py-2">

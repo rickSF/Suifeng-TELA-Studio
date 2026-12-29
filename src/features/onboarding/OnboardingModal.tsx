@@ -1,3 +1,5 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 import React, { useState } from 'react'
 import { CheckCircle2, Cpu, Download, FolderSync, Sparkles } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -93,6 +95,7 @@ export const OnboardingModal: React.FC = () => {
           </div>
         </div>
 
+        <ComputeButton invite />
         {doctor.inventory.videoReady ? (
           <Button size="lg" onClick={() => void handleFinish(false)} className="w-full">
             <CheckCircle2 />

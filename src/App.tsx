@@ -1,3 +1,4 @@
+import { ComputeButton, ComputeDialog } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import { Loader2, Lock } from 'lucide-react'
@@ -174,6 +175,7 @@ export const App: React.FC = () => {
           <div className="studio-stage-bg flex flex-1 flex-col items-center justify-center gap-3.5 text-muted-foreground">
             <Loader2 className="size-7 animate-spin text-[var(--studio-accent)]" />
             <div className="text-sm font-medium">正在初始化 TELA Studio 与硬件体检…</div>
+            <ComputeButton />
           </div>
         ) : inImmersiveProject ? (
           <>
@@ -195,6 +197,7 @@ export const App: React.FC = () => {
 
         <MissingModelsBanner />
         <OnboardingModal />
+        <ComputeDialog />
         <MediaLightbox />
         <StudioToaster theme={theme} />
       </div>

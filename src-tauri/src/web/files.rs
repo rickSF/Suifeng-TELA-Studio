@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! WebUI 文件流式上传落盘（零 base64）与受控目录附件下载接口
 
 use std::path::Path as StdPath;
@@ -31,7 +32,13 @@ pub(super) async fn handle_upload(
     let mut saved_rel_paths: Vec<String> = Vec::new();
     let _ = tokio::fs::create_dir_all(&state.uploads_dir).await;
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    let mut sizes = Vec::new();
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error":"上传中断，请重新选择文件"}))).into_response(),
+        };
         let orig_name = field
             .file_name()
             .map(sanitize_filename)
@@ -51,7 +58,18 @@ pub(super) async fn handle_upload(
             }
         };
 
-        while let Ok(Some(chunk)) = field.chunk().await {
+        let mut size = 0u64;
+        loop {
+            let chunk = match field.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":"上传未完成，未使用该文件"}))).into_response();
+                }
+            };
+            size += chunk.len() as u64;
             if let Err(e) = file.write_all(&chunk).await {
                 let _ = tokio::fs::remove_file(&dest).await;
                 return (
@@ -69,6 +87,7 @@ pub(super) async fn handle_upload(
             )
                 .into_response();
         }
+        sizes.push(size);
         saved_paths.push(dest.to_string_lossy().to_string());
         if let Some(rel) = state.app.paths.to_rel_path(&dest) {
             saved_rel_paths.push(rel);
@@ -77,7 +96,7 @@ pub(super) async fn handle_upload(
 
     (
         StatusCode::OK,
-        Json(json!({ "paths": saved_paths, "relPaths": saved_rel_paths })),
+        Json(json!({ "paths": saved_paths, "relPaths": saved_rel_paths, "sizes": sizes })),
     )
         .into_response()
 }
@@ -150,6 +169,14 @@ pub(super) async fn handle_download(
         state.app.paths.root_dir.join(&norm)
     };
 
+    let Ok(full_path) = full_path.canonicalize() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !state.app.paths.root_dir.canonicalize().is_ok_and(|root|
+        full_path.starts_with(root.join("outputs")) || full_path.starts_with(root.join("projects"))
+    ) {
+        return (StatusCode::FORBIDDEN, "forbidden path").into_response();
+    }
     let file = match File::open(&full_path).await {
         Ok(f) => f,
         Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),

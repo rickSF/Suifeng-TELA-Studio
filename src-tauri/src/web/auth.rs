@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! WebUI 会话持久化、媒体令牌管理与 Cookie/Bearer 鉴权中间件
 
 use std::collections::HashMap;
@@ -147,7 +148,7 @@ pub(super) async fn is_web_authorized(
         if verify_bearer_token(Some(auth), expected_pw) {
             return true;
         }
-        if allow_mcp_bearer {
+        if allow_mcp_bearer && !state.instance {
             let cfg = state.app.config.read().await;
             if cfg.mcp.enabled
                 && McpAccessMode::from_str(&cfg.mcp.access_mode) == McpAccessMode::Full
@@ -212,7 +213,7 @@ pub(super) async fn handle_auth_login(
     {
         let mut sessions = state.sessions.write().await;
         sessions.insert(hash_session_token(&session_token), exp);
-        save_persisted_sessions(&state.sessions_file, &sessions);
+        if !state.instance { save_persisted_sessions(&state.sessions_file, &sessions); }
     }
 
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
@@ -231,7 +232,7 @@ pub(super) async fn handle_auth_logout(
     if let Some(sess) = extract_cookie(&headers, "tela_session") {
         let mut sessions = state.sessions.write().await;
         if sessions.remove(&hash_session_token(sess)).is_some() {
-            save_persisted_sessions(&state.sessions_file, &sessions);
+            if !state.instance { save_persisted_sessions(&state.sessions_file, &sessions); }
         }
     }
     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();

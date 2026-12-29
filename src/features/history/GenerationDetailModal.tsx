@@ -1,3 +1,4 @@
+import { PullButton } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useMemo, useState } from 'react'
 import {
@@ -709,6 +710,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                         {isTauriRuntime() ? '打开所在文件夹' : '下载文件'}
                       </Button>
                     )}
+                    {record.status === 'succeeded' && record.outputRelPath && <PullButton id={record.id} />}
                     {record.projectId && (
                       <Button
                         size="sm"

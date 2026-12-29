@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 导演台项目 CRUD、媒体导入、音视频抽帧/转码、场景切镜、整片导出与素材资产列表命令
 
 use std::path::PathBuf;
@@ -604,8 +605,10 @@ pub(crate) fn collect_history_assets(
     for (sub_dir, src_label, sub_hint) in [
         ("inputs", "历史上传", "快捷创作上传"),
         ("sources", "历史上传", "参考原素材"),
+        ("cloud", "云端取回", "已校验的云端作品"),
     ] {
-        if let Ok(entries) = std::fs::read_dir(quick_root.join(sub_dir)) {
+        let base = if sub_dir == "cloud" { &paths.outputs_dir } else { &quick_root };
+        if let Ok(entries) = std::fs::read_dir(base.join(sub_dir)) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_file() {
@@ -718,4 +721,3 @@ impl StrEmptyFallback for String {
         }
     }
 }
-

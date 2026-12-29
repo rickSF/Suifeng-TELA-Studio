@@ -1,3 +1,4 @@
+import { computeBase, isCloud, isNativeHost, serviceFetch } from './compute'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -117,17 +118,11 @@ let mediaBaseUrl = ''
 let mediaToken = ''
 
 export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean(
-      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ ||
-        (window as unknown as Record<string, unknown>).__TAURI__
-    )
-  )
+  return isNativeHost() && !isCloud()
 }
 
 export function configureMediaServer(baseUrl: string, token: string) {
-  mediaBaseUrl = baseUrl
+  mediaBaseUrl = computeBase() || baseUrl
   mediaToken = token
 }
 
@@ -288,7 +283,7 @@ function notifyAuthRequiredIfNeeded(resp: Response, parsed: unknown) {
     'code' in parsed &&
     (parsed as { code?: unknown }).code === 'AUTH_REQUIRED'
   ) {
-    window.dispatchEvent(new CustomEvent('tela-auth-required'))
+    window.dispatchEvent(new CustomEvent(isCloud() ? 'studio-connect' : 'tela-auth-required'))
   }
 }
 
@@ -320,7 +315,7 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
     const pollOnce = async () => {
       if (settled) return
       try {
-        const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        const resp = await serviceFetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
           credentials: 'same-origin'
         })
         if (resp.status === 404) {
@@ -353,14 +348,18 @@ async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>): Promis
     return tauriInvoke<T>(cmd, args)
   }
   const useAsync = LONG_RUNNING_WEB_CMDS.has(cmd)
+  const requestId = isCloud() && useAsync ? crypto.randomUUID() : ''
   const url = useAsync
-    ? `/api/invoke/${encodeURIComponent(cmd)}?async=1`
+    ? `/api/invoke/${encodeURIComponent(cmd)}?async=1` + (requestId ? `&request_id=${requestId}` : '')
     : `/api/invoke/${encodeURIComponent(cmd)}`
-  const resp = await fetch(url, {
+  const resp = await serviceFetch(url, {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args ?? {})
+  }).catch((error) => {
+    if (requestId) throw new Error(`连接中断。请先在「云端算力」核对任务 ${requestId.slice(0, 8)}，避免重复提交。`)
+    throw error
   })
   const text = await resp.text()
   let parsed: unknown = null
@@ -403,7 +402,7 @@ const sseListeners = new Map<string, Set<EventHandler>>()
 
 function ensureSseConnected() {
   if (sharedEventSource || typeof EventSource === 'undefined') return
-  const es = new EventSource('/api/events')
+  const es = new EventSource(computeBase() + '/api/events')
   es.addEventListener('tela', (ev) => {
     try {
       const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
@@ -455,19 +454,23 @@ export async function uploadBrowserFiles(files: FileList | File[]): Promise<stri
   for (const f of arr) {
     form.append('file', f, f.name)
   }
-  const resp = await fetch('/api/upload', {
+  const resp = await serviceFetch('/api/upload', {
     method: 'POST',
     credentials: 'same-origin',
     body: form
   })
   const data = (await resp.json().catch(() => ({}))) as {
     paths?: string[]
+    sizes?: number[]
     error?: string
     code?: string
   }
   notifyAuthRequiredIfNeeded(resp, data)
   if (!resp.ok) {
     throw new Error(data.error || `上传文件失败 (${resp.status})`)
+  }
+  if (isCloud() && (data.paths?.length !== arr.length || arr.some((f, i) => f.size !== data.sizes?.[i]))) {
+    throw new Error('上传校验未通过，未提交生成。请重新选择文件。')
   }
   return Array.isArray(data.paths) ? data.paths : []
 }
@@ -513,16 +516,16 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
 
 export const telaApi = {
   getWebAuthStatus: async (): Promise<WebAuthStatus> => {
-    if (isTauriRuntime()) {
+    if (isTauriRuntime() || isCloud()) {
       return { authRequired: false, authenticated: true }
     }
-    const resp = await fetch('/api/auth/status', { credentials: 'same-origin' })
+    const resp = await serviceFetch('/api/auth/status', { credentials: 'same-origin' })
     if (!resp.ok) return { authRequired: false, authenticated: true }
     return (await resp.json()) as WebAuthStatus
   },
 
   webAuthLogin: async (password: string): Promise<void> => {
-    const resp = await fetch('/api/auth/login', {
+    const resp = await serviceFetch('/api/auth/login', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -536,14 +539,14 @@ export const telaApi = {
   },
 
   webAuthLogout: async (): Promise<void> => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+    await serviceFetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
     resetSseConnection()
   },
 
   getWebRuntimeState: async (): Promise<WebRuntimeState | null> => {
     if (isTauriRuntime()) return null
     try {
-      const resp = await fetch('/api/runtime-state', { credentials: 'same-origin' })
+      const resp = await serviceFetch('/api/runtime-state', { credentials: 'same-origin' })
       if (!resp.ok) return null
       return (await resp.json()) as WebRuntimeState
     } catch {
@@ -687,7 +690,7 @@ export const telaApi = {
     rpcInvoke<ServerDirListing>('browse_server_dir', { path: path || null }),
   readLicenseNotices: () => rpcInvoke<LicenseBundle>('read_license_notices'),
   openExternalUrl: async (url: string) => {
-    if (isTauriRuntime()) {
+    if (isNativeHost()) {
       try {
         await tauriOpenUrl(url)
         return

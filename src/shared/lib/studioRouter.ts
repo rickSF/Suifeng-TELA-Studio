@@ -6,7 +6,7 @@
  * 完整支持浏览器刷新保持当前页、前进/后退与标签页标题同步。
  */
 
-import { isTauriRuntime } from '@/shared/lib/telaBridge'
+import { isNativeHost as isTauriRuntime } from '@/shared/lib/compute'
 import type { HomeSection } from '@/stores/useStudioStore'
 
 export type QuickTabParam = 'video' | 'image' | 'upscale'

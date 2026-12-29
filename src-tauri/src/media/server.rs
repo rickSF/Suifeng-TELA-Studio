@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 本地 loopback 流式媒体 HTTP 服务：
 //! 完整支持 HTTP 206 Partial Content (Range) 秒拖 MP4，彻底告别 base64 与全量读盘。
 
@@ -105,7 +106,7 @@ impl LocalMediaServer {
             paths.root_dir.clone(),
             paths.ffmpeg_bin.clone(),
             token.clone(),
-        );
+        ).merge(crate::compute::router(addr.to_string(), false));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -153,6 +154,12 @@ async fn serve_media_file(
     }
 
     let full_path = state.root_dir.join(&cleaned);
+    if !cleaned.starts_with("models/refmods/") {
+        let approved = state.root_dir.canonicalize().ok().zip(full_path.canonicalize().ok())
+            .is_some_and(|(root, file)| ["outputs", "projects", "data/live_preview"].iter()
+                .any(|dir| file.starts_with(root.join(dir))));
+        if !approved {return (StatusCode::NOT_FOUND, "not found").into_response();}
+    }
     let orig_meta = match tokio::fs::metadata(&full_path).await {
         Ok(m) if m.is_file() => m,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),

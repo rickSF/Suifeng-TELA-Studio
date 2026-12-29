@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 pub mod commands;
+pub mod compute;
 pub mod error;
 pub mod events;
 pub mod history;
@@ -101,6 +102,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            compute::compute_control,
             commands::get_bootstrap_info,
             commands::run_doctor,
             commands::get_config,

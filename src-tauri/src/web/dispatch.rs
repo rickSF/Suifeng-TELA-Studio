@@ -26,6 +26,7 @@ use crate::web::WebServerState;
 pub(super) struct InvokeQuery {
     #[serde(rename = "async", default)]
     async_mode: Option<String>,
+    request_id: Option<String>,
 }
 
 fn is_async_requested(q: &InvokeQuery, headers: &HeaderMap) -> bool {
@@ -51,10 +52,16 @@ pub(super) async fn handle_invoke(
     if !is_web_authorized(&state, &headers, false).await {
         return unauthorized_response();
     }
+    if state.instance && (cmd.starts_with("mcp_") || cmd.starts_with("open_") || cmd.starts_with("reveal_")) {
+        return (StatusCode::FORBIDDEN,Json(json!({"error":"云端算力服务未开放该管理操作"}))).into_response();
+    }
     let args = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
 
     if is_async_requested(&q, &headers) {
-        let task_id = format!("wt_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let task_id=match q.request_id.as_deref() {
+            Some(id)=>match Uuid::parse_str(id){Ok(id)=>format!("wt_{}",id.simple()),Err(_)=>return StatusCode::BAD_REQUEST.into_response()},
+            None=>format!("wt_{}", &Uuid::new_v4().simple().to_string()[..12])
+        };
         let record = WebTaskRecord {
             task_id: task_id.clone(),
             cmd: cmd.clone(),
@@ -64,7 +71,14 @@ pub(super) async fn handle_invoke(
             created_at: now_epoch_ms(),
             finished_at: None,
         };
-        state.tasks.write().await.insert(task_id.clone(), record);
+        {
+            let mut tasks=state.tasks.write().await;
+            if let Some(old)=tasks.get(&task_id){
+                if old.cmd!=cmd {return StatusCode::CONFLICT.into_response()}
+                return (StatusCode::ACCEPTED,Json(json!({"taskId":task_id,"status":old.status}))).into_response();
+            }
+            tasks.insert(task_id.clone(), record);
+        }
 
         let st = state.clone();
         let tid = task_id.clone();

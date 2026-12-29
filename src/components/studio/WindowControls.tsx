@@ -1,8 +1,9 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Copy, Minus, Moon, Square, Sun, X } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
-import { isTauriRuntime } from '@/shared/lib/telaBridge'
+import { isNativeHost as isTauriRuntime } from '@/shared/lib/compute'
 import type { ThemeMode } from '@/hooks/useTheme'
 
 interface Props {
