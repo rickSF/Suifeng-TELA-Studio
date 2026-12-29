@@ -32,7 +32,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default
 
 ## Windows 出厂模板
 
-`packaging/windows` 保存启动器、使用说明、用户技能文本与转发壳 C# 源码。用户技能属于最终用户，维护者运维技能另行管理。`configs` 包含无个人信息的模板。`scripts/windows` 中的检查与打包工具以已经组装好的隔离候选目录为输入，不会从本仓库下载模型或补齐运行时。老版上游打包脚本只供对照。
+`packaging/windows` 保存启动器、使用说明、用户技能文本与转发壳 C# 源码。用户技能属于最终用户，维护者运维技能另行管理。`configs/versions.json` 中的 commit 指向程序构建时的提交，后续只改文档、清单或检查工具的提交不改变这个字段。`configs` 包含无个人信息的模板。`scripts/windows` 中的检查与打包工具以已经组装好的隔离候选目录为输入，不会从本仓库下载模型或补齐运行时。老版上游打包脚本只供对照。
 
 - 转发壳需用 .NET Framework C# 编译器并引用 System.Web.Extensions，真实推理引擎放在 `bin/tela-engine.exe`。引擎、预览解码器、FFmpeg、音频与文本运行时、授权声明按对应版本另备。从仓库根复制 LICENSE、NOTICE 到候选目录，分别命名为 `LICENSE.Studio.txt`、`NOTICE.Studio.txt`。根目录 `LICENSE` 保留引擎原许可。切勿将 src、个人配置或用户模型直接复制到分发包。
 - 先在隔离副本验收，再按用户确认的范围组装。技能源与随包嵌套归档须逐文件一致。`models` 是真实目录，只带预览解码器。候选与输出应互相独立，已有文件不覆盖。当前 V11 暂停打包。

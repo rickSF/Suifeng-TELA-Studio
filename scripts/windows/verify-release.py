@@ -55,7 +55,7 @@ for n in names:
     require(not low.endswith(('.log','.tmp','.bak','.sqlite3','instance.json','settings.json','项目开发文档.md','clean-for-share.ps1','打包前清理.bat','uninstall.exe')),n)
     if low.endswith(('.json','.txt','.md','.cmd','.bat','.ps1','.html','.js','.config','.py')):
         b=read(n).lower().replace(b'\\\\',b'\\')
-        require(not any(x in b for x in (b'c:\\users\\administrator',b'e:\\tela-',b'd:\\cargo-target',b'e:/tela-',b'c:/users/administrator')), 'machine path '+n)
+        require(not re.search(rb'[a-z]:[\\/](?:users[\\/]administrator|tela-|cargo-target)', b), 'machine path '+n)
 for n in ['TelaStudio.exe','启动图形界面.bat','使用说明.txt','tela.cmd','doctor.bat','LICENSE','ffmpeg/ffmpeg.exe','ffmpeg/ffprobe.exe','tools/llama/llama-server.exe']:
     require(n in names and size(n)>0,n)
 require('portable.flag' in names and size('bin/tela.exe')==12288 and size('bin/tela-engine.exe')>1000000,'runtime')

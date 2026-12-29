@@ -1,5 +1,10 @@
 随风 TELA Studio V11  |  使用与迁移说明
 
+「关于我们」提供随风版与三个上游项目的仓库地址。
+随风版源码 https://github.com/rickSF/Suifeng-TELA-Studio
+工作台许可见 LICENSE.Studio.txt 和 NOTICE.Studio.txt，引擎许可单独保留在 LICENSE。
+制作歌曲 MV 直接导入歌曲即可。使用云端前请核对服务和模型的授权范围。
+
 快速开始
 ========
 1. 将整合包解压到固态硬盘，建议使用不含中文和空格的目录。不要直接在压缩包内运行。

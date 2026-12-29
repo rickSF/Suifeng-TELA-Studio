@@ -12,10 +12,10 @@
     },
     "telaStudio": {
       "version": "0.1.0",
-      "commit": "1ff3ca1d05e35c46d31ba9c7b1433762dd31c406",
+      "commit": "56dd8901d7a4daaf985afd2e5f27efcddf6ae96f",
       "upstream": "https://github.com/SmartRick/TelaStudio",
       "artifact": "TelaStudio.exe",
-      "branch": "custom/studio-kit",
+      "branch": "main",
       "upstreamCommit": "5411a5a61df8652351270b677cbe41c6c2a999e5"
     },
     "telaDesktop": {
@@ -27,7 +27,7 @@
   "customLayer": {
     "version": "1.2.0-dev",
     "config": "kit-config.json",
-    "notes": "本机试用。配音与字幕、AI 导演 MV 分设两个导航入口。MV 使用导入的原声音轨、自动分镜和导演台逐镜生成。未打包。",
+    "notes": "Windows 本机验收。配音与字幕、AI 导演 MV 独立导航，关于我们提供随风与三个上游地址，保留许可和致谢。未打包。",
     "audioRuntime": "tools/audio/0.9.9/audiocpp_cli.exe"
   }
 }
