@@ -1818,7 +1818,23 @@ export const QuickCreateView: React.FC = () => {
               <div className="flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
-                  <PromptOptimizeButton value={vidPrompt} onChange={setVidPrompt} kind="video" />
+                  <PromptOptimizeButton
+                    value={vidPrompt}
+                    onChange={setVidPrompt}
+                    kind="video"
+                    video={{
+                      durationSec: vidDuration,
+                      fps: 24,
+                      muted: vidAudio === 'mute',
+                      first: vidRefMode === 'keyframes' ? firstFramePath : null,
+                      last: vidRefMode === 'keyframes' ? lastFramePath : null,
+                      refs: vidRefMode === 'omni' ? [
+                        ...refPaths.map((path, i) => ({ kind: 'image' as const, slot: i + 1, path })),
+                        ...refVideoPaths.map((_, i) => ({ kind: 'video' as const, slot: i + 1 })),
+                        ...refAudioPaths.map((_, i) => ({ kind: 'audio' as const, slot: i + 1 }))
+                      ] : []
+                    }}
+                  />
                 </div>
                 {vidRefMode === 'omni' ? (
                   <MentionPromptEditor

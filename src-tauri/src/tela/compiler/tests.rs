@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 use std::collections::BTreeMap;
 
 use serde_json::json;
@@ -659,4 +660,48 @@ fn test_per_shot_seed_priority_and_global_plus_shot_mentions() {
     for f in created_files {
         let _ = std::fs::remove_file(f);
     }
+}
+
+#[test]
+fn h3_mv_binds_the_picture_once_without_a_global_prefix_and_detects_deletion() {
+    let paths = mock_paths();
+    let inv = mock_inventory("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    let mut p = build_default_project(Some("MV".into()), Some("blank"), Some("16:9"));
+    let rel = "projects/p_h3/lead.png";
+    let file = paths.root_dir.join(rel);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"test").unwrap();
+    p.shared.images.push(DirectorAsset {
+        id: "lead".into(), kind: "image".into(), slot_index: 0, alias: "MV 主体".into(),
+        rel_path: rel.into(), original_name: None, thumb_rel_path: None,
+    });
+    p.shared.common_prompt = "Keep the subject in <Picture 1> consistent throughout this shot.".into();
+    p.shots[0].mode = "r2v".into();
+    p.shots[0].prompt = "subject_definitions:\n<Subject 1> from <Picture 1>\n\ndetailed_description:\n[Shot 1] <Subject 1> walks.".into();
+    for enabled in [true, false] {
+        p.shared.common_enabled = enabled;
+        let c = compile_shot_video_request(&paths, &p, 0, &inv, "int8", None, None).unwrap();
+        assert_eq!(c.effective_prompt, p.shots[0].prompt);
+        assert_eq!(c.body["prompt"], c.effective_prompt);
+        assert_eq!(c.ref_image_rels, [rel]);
+        assert_eq!(c.body["images"].as_array().unwrap().len(), 1);
+    }
+    p.shared.images.clear();
+    assert!(compile_shot_video_request(&paths, &p, 0, &inv, "int8", None, None).is_err());
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn h3_frame_instructions_do_not_bind_unrelated_assets_or_keep_stale_times() {
+    let base = "integrated_multimodal_description: [Shot 1] Sunrise.";
+    let first = align_h3(base, true, false, 5.0);
+    assert!(first.contains("<Picture 1>"));
+    assert_eq!(h3_body(&first), base);
+    let last = align_h3(&first, false, true, 5.25);
+    assert!(last.contains("5.25-second mark"));
+    let both = align_h3(&last, true, true, 7.50);
+    assert!(both.contains("Picture 2 (from Shot 1)") && both.contains("7.50-second mark"));
+    assert!(!both.contains("5.25"));
+    assert_eq!(align_h3(&both, false, false, 7.50), base);
+    assert_eq!(align_h3("custom", true, true, 2.), "custom");
 }

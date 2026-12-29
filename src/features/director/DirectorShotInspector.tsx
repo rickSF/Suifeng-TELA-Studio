@@ -241,6 +241,12 @@ export const DirectorShotInspector: React.FC<Props> = ({
 
   const isKeyframeTab = activeWorkflowTab === 'keyframe'
   const isVideoEditTab = activeWorkflowTab === 'video'
+  const mvLead = project.syncToAudio && shot.mode === 'r2v'
+    ? project.shared.images.find((a) => a.alias === 'MV 主体')
+    : undefined
+  const videoRefs = mentionCatalog
+    .filter((a) => a.activeNumber != null || a.scope === 'shot' || a.id === mvLead?.id)
+    .map((a) => ({ kind: a.kind, slot: a.slotNumber, path: a.kind === 'image' ? a.relPath : undefined }))
 
   const activeJob = liveJobs[shot.id]
   const isThisShotRunning = Boolean(
@@ -1273,9 +1279,37 @@ export const DirectorShotInspector: React.FC<Props> = ({
               <IconFileDescription className="size-4 text-[var(--studio-accent)]" />
               画面与动作描述
             </span>
-            <PromptOptimizeButton value={shot.prompt} onChange={handlePromptChange} kind="video" />
+            <PromptOptimizeButton
+              key={shot.id}
+              value={shot.prompt}
+              kind="video"
+              video={{
+                durationSec: shot.durationSec,
+                fps: project.canvas.fps,
+                first: isKeyframeTab ? shot.startFrame?.relPath : undefined,
+                last: isKeyframeTab ? shot.endFrame?.relPath : undefined,
+                refs: isKeyframeTab ? [] : videoRefs,
+                common: project.shared.commonEnabled ? project.shared.commonPrompt : '',
+                muted: (shot.audioOverride ? shot.audioMode : project.canvas.audioMode) === 'mute',
+                mv: project.syncToAudio
+              }}
+              onChange={(next) => {
+                // Keyframes use their own media slots. Rebuild the alignment line at render time.
+                const body = isKeyframeTab
+                  ? next.replace(/^(?:For the target video, at 0\.00 seconds|How the reference pictures align)[^\n]*\n\n(?=integrated_multimodal_description:)/, '')
+                  : next
+                handlePromptChange(body)
+              }}
+            />
           </div>
 
+          {mvLead && (
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {shot.prompt.includes(officialTagForAsset('image', mvLead.slotIndex + 1))
+                ? '本镜已引用 MV 主体。换图后请重新优化，核对发型与服装。'
+                : '本镜未单独引用 MV 主体。点「AI 优化」读图并补上引用。'}
+            </p>
+          )}
           <DirectorMentionEditor
             value={shot.prompt}
             onChange={handlePromptChange}

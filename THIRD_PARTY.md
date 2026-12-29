@@ -9,6 +9,10 @@
 依赖锁定见 [pnpm-lock.yaml](pnpm-lock.yaml) 和 [Cargo.lock](src-tauri/Cargo.lock)。许可证和来源说明随源码保留。本仓库不分发模型、预编译运行时、个人项目或云镜像。对外发布前按实际依赖逐项核对许可、归属、修改说明、授权文件和再分发条件，尤其是引擎、FFmpeg、音频工具及各模型。
 
 
+## H3 提示词规范
+
+Windows 测试目录单独放置 `skills/h3-prompt-writing`，使用 [TelaDesktop](https://github.com/mailzwj/TelaDesktop) 随应用提供的 `SKILL.md`、`references/base-en.txt` 和 `references/ref-en.txt`。随附的 `SOURCE.md` 记录了 2026-12-13 的随应用分发说明。第三方原文与样例不纳入本源码仓库的 Apache 许可。本仓库包含独立实现的模式选择、视觉输入、格式组装与校验。程序按文件摘要检查后选取相关规则送入本机模型，独立源码构建未放置对应资源时会显示“内置 H3 规则”。运行无需启动其他客户端。
+
 ## 许可范围和发布检查
 
 - [TelaStudio 原始 Apache-2.0 许可](https://github.com/SmartRick/TelaStudio/blob/5411a5a61df8652351270b677cbe41c6c2a999e5/LICENSE) 保存在根目录 [LICENSE](LICENSE)。保留上游历史及归属，修改文件标明随风版变更，另见 [NOTICE](NOTICE)。

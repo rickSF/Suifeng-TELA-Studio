@@ -45,6 +45,7 @@ pub struct KitStatus {
     pub tutorials: Vec<KitTutorial>,
     pub audio: super::studio_media::AudioStatus,
     pub llama_ready: bool,
+    pub h3_guides: bool,
     pub llama_server_path: Option<String>,
     pub llm_model_path: Option<String>,
     pub llm_mmproj_path: Option<String>,
@@ -201,6 +202,7 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
             .unwrap_or_else(|| DEFAULT_QUARK_URL.to_string()),
         tutorials,
         audio: super::studio_media::status(&state.paths),
+        h3_guides: super::h3::guides_available(&state.paths.root_dir),
         llama_ready: llama.is_some() && model.is_some(),
         llama_server_path: llama.map(|p| p.to_string_lossy().to_string()),
         llm_model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -311,7 +313,7 @@ async fn ensure_llama_started(
     cmd.arg("-m")
         .arg(model)
         .arg("-c")
-        .arg("4096")
+        .arg(if mmproj.is_some() { "8192" } else { "4096" })
         .arg("--parallel")
         .arg("1")
         .arg("-ngl")
@@ -383,8 +385,7 @@ fn build_system_prompt(kind: &str, action: &str, language: &str) -> String {
     };
     let kind_hint = match kind {
         "ideogram" => "这是 Ideogram 4.6 图像提示词：擅长海报/排版/文字设计/插画，请明确主体、构图、配色、材质、印刷/插画风格与画面内文字（如需画面文字，用双引号写清）。",
-        "image" => "这是 H3 静帧图像提示词：请写清主体、构图/机位、光线、镜头、材质与画面细节，追求真实摄影或电影质感。",
-        _ => "这是 TELA H3 视频提示词：请写清主体、动作、场景、运镜、光线、情绪与镜头节奏；如原提示词包含 @image1/@video1/@audio1 等引用标记，必须原样保留，不要新增或删除引用。",
+        _ => "这是 H3 静帧图像提示词：请写清主体、构图/机位、光线、镜头、材质与画面细节，追求真实摄影或电影质感。",
     };
     format!(
         "你是一名专业 AI 视觉提示词工程师，正在优化用户输入。{kind_hint}\n\
@@ -433,7 +434,7 @@ fn clean_llm_output(raw: &str) -> String {
 }
 
 /// Called while holding the prompt or GPU lock.
-pub(super) async fn local_llm(state: &AppState) -> AppResult<(u16, PathBuf)> {
+pub(super) async fn local_llm(state: &AppState, vision: bool) -> AppResult<(u16, PathBuf)> {
     let root = state.paths.root_dir.clone();
     let manifest = load_manifest(&root);
     let server = find_llama_server(&root, &manifest).ok_or_else(|| {
@@ -452,9 +453,13 @@ pub(super) async fn local_llm(state: &AppState) -> AppResult<(u16, PathBuf)> {
     if state.supervisor.connection_info().await.is_some() {
         state.supervisor.free_vram().await?;
     }
-    // 输入只有文本，默认无需加载视觉投影模型，避免浪费显存或配错 GGUF。
-    let explicit_mmproj = manifest.llm_mmproj.as_ref().and(mmproj.as_deref());
-    let port = ensure_llama_started(&root, &server, &model, explicit_mmproj).await?;
+    // A text-only server cannot inspect images. Restart it when switching modes.
+    let projection = if vision {
+        Some(mmproj.as_deref().ok_or_else(|| AppError::msg(
+            "未找到读图模型。请将与本地 GGUF 匹配的 mmproj 文件放入 models/llm，然后重试。"
+        ))?)
+    } else { None };
+    let port = ensure_llama_started(&root, &server, &model, projection).await?;
     Ok((port, model))
 }
 
@@ -472,6 +477,11 @@ pub(super) async fn complete(port: u16, body: serde_json::Value) -> AppResult<St
         .map_err(|e| AppError::msg(format!("调用本地提示词模型失败: {e}")))?;
     if !resp.status().is_success() {
         let status = resp.status();
+        // Multimodal errors can echo the data URL. Never surface input pixels.
+        if body["messages"][1]["content"].as_array().is_some_and(|items|
+            items.iter().any(|v| v["type"] == "image_url")) {
+            return Err(AppError::msg(format!("本地视觉模型无法处理图片（{status}）。请检查 GGUF 与 mmproj 是否匹配，或减少图片和文字后重试。")));
+        }
         let text = resp.text().await.unwrap_or_default();
         return Err(AppError::msg(format!(
             "本地提示词模型返回错误 {status}: {}",
@@ -494,6 +504,7 @@ pub async fn optimize_prompt(
     action: Option<String>,
     language: Option<String>,
     kind: Option<String>,
+    video: Option<super::h3::VideoContext>,
 ) -> AppResult<PromptOptimizeResponse> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
@@ -522,7 +533,10 @@ pub async fn optimize_prompt(
         return Err(AppError::msg("正在生成，请在任务结束后再优化提示词。"));
     }
     let _guard = state.render_ctrl.acquire_prompt().await;
-    let (port,model) = local_llm(state).await?;
+    if kind == "video" {
+        return super::h3::optimize(state, &prompt, video.unwrap_or_default(), action).await;
+    }
+    let (port,model) = local_llm(state, false).await?;
     let started = Instant::now();
     let sys = build_system_prompt(kind, action, language);
     let body = serde_json::json!({

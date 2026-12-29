@@ -53,6 +53,7 @@ export interface KitStatus {
   tutorials: KitTutorial[]
   audio: { runtime: boolean; clone: boolean; asr: boolean; align: boolean; ffmpeg: boolean }
   llamaReady: boolean
+  h3Guides: boolean
   llamaServerPath: string | null
   llmModelPath: string | null
   llmMmprojPath: string | null
@@ -83,7 +84,19 @@ export interface StudioMediaResult {
   text: string
 }
 
+export interface VideoPromptContext {
+  durationSec: number
+  fps: number
+  first?: string | null
+  last?: string | null
+  refs: { kind: 'image' | 'audio' | 'video'; slot: number; path?: string }[]
+  common?: string
+  mv?: boolean
+  muted?: boolean
+}
+
 export interface PromptOptimizeRequest {
+  video?: VideoPromptContext
   prompt: string
   action?: 'expand' | 'polish' | 'translate'
   language?: 'en' | 'zh'
@@ -850,6 +863,7 @@ export const telaApi = {
       prompt: request.prompt,
       action: request.action ?? 'expand',
       language: request.language ?? 'en',
-      kind: request.kind ?? 'video'
+      kind: request.kind ?? 'video',
+      video: request.video
     })
 }

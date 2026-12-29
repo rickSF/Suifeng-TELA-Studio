@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! DirectorShot -> TELA /v1/videos 请求编译器
 //! 负责 17k+5 帧对齐、32 倍数 MP 画布、<Picture/Video/Audio K> 紧凑重排、
 //! 模型与 Turbo LoRA 智能选择、以及与 TELA C++ 校验规则 100% 对齐的前置保护。
@@ -61,6 +62,31 @@ pub(crate) fn snap_extend_overlap_frames(raw: u32, max_total_frames: u32) -> u32
     }
 }
 
+// A keyframe instruction describes first_frame / last_frame. Its <Picture 1>
+// is not an extra reference to the first image in the project's asset bin.
+pub(crate) fn h3_body(text: &str) -> &str {
+    if text.starts_with("For the target video, at 0.00 seconds into the target video,") ||
+        text.starts_with("How the reference pictures align with the target video") {
+        if let Some((_,body))=text.split_once("\n\n"){
+            if body.starts_with("integrated_multimodal_description:"){return body}
+        }
+    }
+    text
+}
+
+pub(crate) fn align_h3(text:&str,first:bool,last:bool,sec:f64)->String{
+    let body=h3_body(text);
+    if !body.starts_with("integrated_multimodal_description:"){return text.to_owned()}
+    let n = body.matches("[Shot ").count().max(1);
+    let instruction=match (first,last){
+        (true,true)=>format!("How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot {n}) aligns with the {sec:.2}-second mark of the target video."),
+        (true,false)=>"For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.".to_owned(),
+        (false,true)=>format!("How the reference pictures align with the target video — <Picture 1> (from [Shot {n}]) aligns with the {sec:.2}-second mark of the target video."),
+        _=>return body.to_owned()
+    };
+    format!("{instruction}\n\n{body}")
+}
+
 pub fn compile_shot_video_request(
     paths: &AppPaths,
     project: &DirectorProject,
@@ -75,20 +101,18 @@ pub fn compile_shot_video_request(
         .get(shot_index)
         .ok_or_else(|| AppError::msg("目标分镜索引越界"))?;
 
-    let raw_prompt =
-        if project.shared.common_enabled && !project.shared.common_prompt.trim().is_empty() {
-            if shot.prompt.trim().is_empty() {
-                project.shared.common_prompt.trim().to_string()
-            } else {
-                format!(
-                    "{}\n{}",
-                    project.shared.common_prompt.trim(),
-                    shot.prompt.trim()
-                )
-            }
-        } else {
-            shot.prompt.trim().to_string()
-        };
+    let body = h3_body(shot.prompt.trim());
+    let common = project.shared.common_prompt.trim();
+    let structured = body.starts_with("subject_definitions:") || body.starts_with("integrated_multimodal_description:");
+    let raw_prompt = if !project.shared.common_enabled || common.is_empty()
+        || (structured && common == "Keep the subject in <Picture 1> consistent throughout this shot." && body.contains("<Picture 1>")) {
+        body.to_owned()
+    } else if structured {
+        // Keep the first line and field order intact when a style prefix is enabled.
+        body.replacen("[Shot 1] ", &format!("[Shot 1] {common} "), 1)
+    } else {
+        format!("{common}\n{body}").trim().to_owned()
+    };
 
     if raw_prompt.is_empty() && !shot.dub_mode {
         return Err(AppError::msg("请先填写该分镜的画面描述提示词"));
@@ -101,6 +125,11 @@ pub fn compile_shot_video_request(
     let (aud_rels, aud_map) =
         select_and_compact(&project.shared.audios, &shot.ref_audios, &m_auds, 3);
 
+    if structured && (m_imgs.iter().any(|i| !img_map.contains_key(&(i+1)))
+        || m_vids.iter().any(|i| !vid_map.contains_key(&(i+1)))
+        || m_auds.iter().any(|i| !aud_map.contains_key(&(i+1)))) {
+        return Err(AppError::msg("H3 提示词的引用已失效，请重新绑定参考素材后再生成"));
+    }
     let final_prompt = remap_prompt_tags(&raw_prompt, &img_map, &vid_map, &aud_map);
 
     let mut abs_images: Vec<String> = Vec::new();
@@ -236,6 +265,9 @@ pub fn compile_shot_video_request(
         project.canvas.custom_height,
     );
     let frames = snap_minimax_frames(shot.duration_sec, project.canvas.fps);
+    let final_prompt = align_h3(&final_prompt,
+        matches!(shot.mode.as_str(),"i2v"|"fl2v") && shot.start_frame.is_some(),
+        shot.mode=="fl2v" && shot.end_frame.is_some(), frames as f64 / project.canvas.fps.max(1) as f64);
 
     let seed = if let Some(s) = shot.seed.filter(|&v| v >= 0) {
         s

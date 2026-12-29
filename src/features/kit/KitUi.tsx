@@ -18,6 +18,7 @@ import {
   copyTextToClipboard,
   telaApi,
   type KitStatus,
+  type VideoPromptContext,
   type KitTutorial
 } from '@/shared/lib/telaBridge'
 
@@ -319,12 +320,18 @@ export function TutorialsModal({
 export function PromptOptimizeButton({
   value,
   onChange,
+  video,
   kind
 }: {
   value: string
+  video?: VideoPromptContext
   onChange: (next: string) => void
   kind: 'video' | 'image' | 'ideogram'
 }) {
+  const isVideo = kind === 'video'
+  const [guides, setGuides] = useState(false)
+  const numImages = Number(!!video?.first) + Number(!!video?.last) + (video?.refs.filter((a) => a.kind === 'image').length ?? 0)
+  const h3mode = video?.refs.length ? 'Ref2VA' : video?.first ? (video.last ? 'FL2VA' : 'I2VA') : video?.last ? 'L2VA' : 'T2VA'
   const [open, setOpen] = useState(false)
   const [action, setAction] = useState<'expand' | 'polish' | 'translate'>('expand')
   const [language, setLanguage] = useState<'en' | 'zh'>('en')
@@ -341,7 +348,7 @@ export function PromptOptimizeButton({
     setError('')
     setMeta('')
     setCopied(false)
-    void telaApi.getKitStatus().then(s => setQuarkUrl(s.quarkUrl || DEFAULT_QUARK)).catch(() => {})
+    void telaApi.getKitStatus().then(s => { setQuarkUrl(s.quarkUrl || DEFAULT_QUARK); setGuides(s.h3Guides) }).catch(() => {})
   }, [open])
 
   const run = async () => {
@@ -350,13 +357,15 @@ export function PromptOptimizeButton({
       return
     }
     setBusy(true)
+    setResult('')
     setError('')
     setCopied(false)
     try {
       const resp = await telaApi.optimizePrompt({
         prompt: value.trim(),
         action,
-        language: action === 'translate' ? 'en' : language,
+        video,
+        language: isVideo || action === 'translate' ? 'en' : language,
         kind
       })
       setResult(resp.text)
@@ -379,7 +388,7 @@ export function PromptOptimizeButton({
         type="button"
         onClick={() => setOpen(true)}
         className="inline-flex items-center gap-1 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-2 py-1 text-[11.5px] font-semibold text-[var(--studio-accent)] transition hover:border-[var(--studio-accent)] hover:bg-[var(--studio-surface-3)] cursor-pointer"
-        title="用本地 Qwen 模型扩写 / 润色 / 中译英（仅在本机运行）"
+        title={isVideo ? '根据视频模式与已选参考图生成 H3 标准提示词' : '用本地 Qwen 模型扩写 / 润色 / 中译英'}
       >
         <IconSparkles className="size-3.5" />
         AI 优化
@@ -406,7 +415,7 @@ export function PromptOptimizeButton({
                         ? 'Ideogram 4.6 图像提示词'
                         : kind === 'image'
                           ? 'H3 静帧图像提示词'
-                          : 'H3 视频提示词'}{' '}
+                          : 'H3 标准视频提示词 · ' + h3mode}{' '}
                       · 本地 Qwen 模型，断网可用
                     </div>
                   </div>
@@ -429,6 +438,15 @@ export function PromptOptimizeButton({
                   </div>
                 </div>
 
+                {isVideo && (
+                  <div className="rounded-xl bg-[var(--studio-surface-2)] px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                    <strong className="text-foreground">
+                      {guides ? 'h3-prompt-writing' : '内置 H3 规则'} · {h3mode === 'Ref2VA' ? '全能参考六段式' : '基础三段式'}
+                    </strong>
+                    <p>{numImages ? `本机将读取 ${numImages} 张图片，按图保留人物与服装。` : '未选参考图。'}英文描述，保留对白和画面文字的原语言。</p>
+                    {video?.refs.some((a) => a.kind !== 'image') && <p>视频和音频仅保留引用编号，不做内容识别。</p>}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-4">
                   <div className="flex flex-col gap-1.5">
                     <div className="text-xs font-semibold text-muted-foreground">优化方式</div>
@@ -459,7 +477,7 @@ export function PromptOptimizeButton({
                       ))}
                     </div>
                   </div>
-                  <div className="flex flex-col gap-1.5">
+                  {!isVideo && <div className="flex flex-col gap-1.5">
                     <div className="text-xs font-semibold text-muted-foreground">输出语言</div>
                     <div className="flex items-center gap-1 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-semibold">
                       {(
@@ -483,7 +501,7 @@ export function PromptOptimizeButton({
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </div>}
                   <Button size="sm" variant="accent" className="mt-5" disabled={busy} onClick={() => void run()}>
                     <IconSparkles className="size-4" />
                     {busy ? '生成中…' : '开始优化'}
@@ -539,7 +557,7 @@ export function PromptOptimizeButton({
                       <Button size="sm" variant="secondary" onClick={() => setResult('')} disabled={!result}>
                         清空
                       </Button>
-                      <Button
+                      {!isVideo && <Button
                         size="sm"
                         variant="secondary"
                         onClick={() => {
@@ -548,7 +566,7 @@ export function PromptOptimizeButton({
                         }}
                       >
                         追加到原提示词
-                      </Button>
+                      </Button>}
                       <Button
                         size="sm"
                         variant="accent"

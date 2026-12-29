@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AtSign, Image as ImageIcon, Music, Video } from 'lucide-react'
@@ -855,6 +856,20 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             stack[stack.length - 1].caret = preCaret
           } else if (stack.length >= 1) {
             stack[stack.length - 1] = { value: preClean, caret: preCaret }
+          }
+        }
+        // A click inside "movement" should not produce "move<Picture 1>ment".
+        if (range.collapsed && range.startContainer.nodeType === Node.TEXT_NODE) {
+          const text = range.startContainer as Text
+          const offset = range.startOffset
+          if (/[A-Za-z0-9]$/.test(text.data.slice(0, offset))) {
+            const tail = text.data.slice(offset).match(/^[A-Za-z0-9]+/)?.[0] ?? ''
+            range.setStart(text, offset + tail.length)
+            range.collapse(true)
+            const gap = document.createTextNode(' ')
+            range.insertNode(gap)
+            range.setStartAfter(gap)
+            range.collapse(true)
           }
         }
         const chip = document.createElement('span')

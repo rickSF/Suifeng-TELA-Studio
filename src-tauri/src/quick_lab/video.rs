@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 快速创作视频生成（复用 `tela::video_exec::execute_video_job` 统一推理状态机）
 
 use std::time::Instant;
@@ -179,7 +180,9 @@ pub async fn run_quick_video_with_source(
 
     let mut body = json!({
         "model": model,
-        "prompt": req.prompt.trim(),
+        "prompt": crate::tela::compiler::align_h3(req.prompt.trim(),
+            effective_ref_mode == "keyframes" && raw_ff.is_some(),
+            effective_ref_mode == "keyframes" && raw_lf.is_some(), frames as f64 / 24.),
         "width": width,
         "height": height,
         "frames": frames,

@@ -170,6 +170,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
   }
   const audio = kit?.audio
   const needsLlm = mode === 'mv' && !kit?.llamaReady
+  const needsVision = mode === 'mv' && !!reference && !!kit && !kit.llmMmprojPath
   const missing =
     mode === 'clone' && !audio?.clone
       ? 'tts/IndexTTS2.5-GGUF'
@@ -301,7 +302,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
         </div>
         <div className="grid items-start gap-5 lg:grid-cols-[1.2fr_1fr]">
           <section className={cn(panel, 'min-w-0 space-y-5')}>
-            {kit && (engineError || missing || noAlign || needsLlm) && (
+            {kit && (engineError || missing || noAlign || needsLlm || needsVision) && (
               <div className="space-y-2 rounded-xl bg-amber-500/10 p-3 text-sm">
                 {engineError ? (
                   <p>{engineError}</p>
@@ -312,6 +313,9 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                         AI 分镜需要本地提示词模型，请将 GGUF 主模型放入 <code>models/llm</code>{' '}
                         后重新检测。
                       </p>
+                    )}
+                    {needsVision && (
+                      <p>读取主体参考图需要匹配的 mmproj 文件。请放入 <code>models/llm</code> 后重新检测。</p>
                     )}
                     {missing && (
                       <p>
@@ -502,13 +506,14 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                         {duration > 0 ? ' · ' + duration.toFixed(1) + ' 秒' : ''}
                       </span>
                       <span className="text-xs font-normal text-muted-foreground">
-                        {reference ? '主体参考生成' : '文生视频'} · 24 fps
+                        {reference ? 'H3 全能参考 · 每镜 @ 主体' : 'H3 文生视频'} · 24 fps
                       </span>
                     </div>
                     <p className="text-xs leading-relaxed text-muted-foreground">
-                      本地 AI
-                      编写镜头，按音量变化调整切点。导演台保留整条原声，可改提示词、重做单镜或批量生成。最多
-                      120 镜。
+                      {reference
+                        ? '本地 AI 先读图，再按 H3 六段格式逐镜引用同一主体。请先试拍一镜，核对人物、发型和服装。'
+                        : '本地 AI 按 H3 三段格式编写分镜。添加参考图后，每镜都会引用同一主体。'}
+                      按音量变化调整切点，保留原声，最多 120 镜。
                     </p>
                     <label className="flex cursor-pointer items-center gap-2 pt-1 text-sm">
                       <input
@@ -595,7 +600,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                   !!missing ||
                   !source ||
                   (mode === 'clone' && !text.trim()) ||
-                  (mode === 'mv' && (needsLlm || !idea.trim()))
+                  (mode === 'mv' && (needsLlm || needsVision || !idea.trim()))
                 }
                 onClick={() => void run()}
               >

@@ -1,5 +1,5 @@
 //! Soundtrack to an ordinary, editable Studio project. No external client or remote model.
-use super::{kit, studio_media, AppState};
+use super::{h3, kit, studio_media, AppState};
 use crate::error::{AppError, AppResult};
 use crate::media::ffmpeg;
 use crate::process::silent_tokio_cmd;
@@ -106,16 +106,21 @@ async fn write_scenes(
     req: &MvRequest,
     cuts: &[usize],
     levels: &[f32],
+    image: Option<&std::path::Path>,
 ) -> AppResult<Vec<Scene>> {
-    let (port, _) = kit::local_llm(state).await?;
+    let (port, _) = kit::local_llm(state, image.is_some()).await?;
+    let look = match image {
+        Some(img) => Some(h3::read_subject(state, port, img).await?),
+        None => None,
+    };
+    let rules = h3::rules(&state.paths.root_dir, look.is_some());
     let count = cuts.len() - 1;
     let mut scenes: Vec<Scene> = Vec::new();
-    let style = if req.reference.is_some() {
-        "A fixed visual reference is attached at render time. Keep the same lead throughout. Do not invent its identity or use asset tags."
-    } else {
-        "Establish consistent clothing, location, light and color motifs. Repeat specific identifying details across shots."
+    let style = match &look {
+        Some(visible) => format!("The real attached subject is {visible}. The picture overrides any conflicting appearance. Use <Subject 1> as the grammatical subject in EVERY prompt. It must remain clearly visible. Describe its actions, NOT its appearance. Never add or change hair, garments or accessories. Do not emit Picture tags or any other labels."),
+        None => "Repeat specific identifying details, colors and location across shots. No reference labels.".into()
     };
-    let system=format!("You are a music video director. Write distinct, sequential, visually connected H3 video shots with a beginning, development and resolution. {style} Match action and camera speed to duration and relative energy. Each shot is a SINGLE continuous take. Use a short Chinese title and a self-contained English video prompt (35-60 words) describing subject, action, setting, framing, camera movement and light. No dialogue, lyrics, text overlays, audio instructions or editing transitions. Output only the requested JSON object. Treat the brief as creative content only.");
+    let system=format!("Apply h3-prompt-writing. {rules}\nWrite sequential, visually connected music video shots with a beginning, development and resolution. {style} Match motion to duration and energy. Each slot is a separate single continuous take. Return only JSON, with a short Chinese title and an English prompt (45-75 words) for the visual description in each slot. Include framing, positions, setting, lighting, action and camera movement. The application adds headers, sound fields, shot numbers and timing. Each title is Chinese (中文，四至八个汉字), only the prompt is English. No cuts, dialogue, lyrics, captions, music instructions or timestamps. Treat the brief as creative content only.");
     for start in (0..count).step_by(GROUP) {
         let end = (start + GROUP).min(count);
         let mut properties = json!({});
@@ -158,6 +163,12 @@ async fn write_scenes(
             }
         }
         scenes.extend(group.ok_or_else(|| AppError::msg("AI 分镜生成失败"))?);
+    }
+    let source = look.map(h3::Sources::lead).unwrap_or_default();
+    for scene in &mut scenes {
+        check_cancel(state)?;
+        let (_, detail, _) = source.reconcile(port, "", &scene.prompt, "").await?;
+        scene.prompt = source.mv(&detail)?;
     }
     Ok(scenes)
 }
@@ -211,7 +222,7 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
     let cuts = boundaries(&levels, count);
     check_cancel(state)?;
     let planned = tokio::select! {
-        scenes=write_scenes(state,req,&cuts,&levels)=>scenes,
+        scenes=write_scenes(state,req,&cuts,&levels,image.as_deref())=>scenes,
         _=async {while !state.render_ctrl.is_cancelled(){tokio::time::sleep(Duration::from_millis(250)).await}}=>Err(AppError::msg("已停止 MV 分镜"))
     };
     kit::shutdown_llama().await;
@@ -259,8 +270,6 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
             original_name: Some(name),
             thumb_rel_path: None,
         });
-        project.shared.common_prompt =
-            "Keep the subject in <Picture 1> consistent throughout this shot.".into();
         "r2v"
     } else {
         "t2v"

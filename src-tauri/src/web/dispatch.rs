@@ -315,6 +315,7 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
             #[serde(default)] action: Option<String>,
             #[serde(default)] language: Option<String>,
             #[serde(default)] kind: Option<String>,
+            #[serde(default)] video: Option<ops::VideoContext>,
         }),
 
         // 快速创作与统一生成历史

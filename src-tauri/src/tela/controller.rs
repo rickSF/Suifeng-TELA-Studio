@@ -64,7 +64,10 @@ impl RenderController {
     }
 
     pub(crate) async fn acquire_prompt(&self) -> OwnedMutexGuard<()> {
-        self.gpu_lock.clone().lock_owned().await
+        let permit = self.gpu_lock.clone().lock_owned().await;
+        // A previous cancelled render must not cancel this prompt's image decoder.
+        self.cancelled.store(false, Ordering::SeqCst);
+        permit
     }
 
     pub fn is_busy(&self) -> bool {

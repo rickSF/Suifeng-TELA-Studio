@@ -528,6 +528,7 @@ pub async fn optimize_prompt(
     action: Option<String>,
     language: Option<String>,
     kind: Option<String>,
+    video: Option<ops::VideoContext>,
 ) -> AppResult<PromptOptimizeResponse> {
-    ops::optimize_prompt(&state, prompt, action, language, kind).await
+    ops::optimize_prompt(&state, prompt, action, language, kind, video).await
 }
