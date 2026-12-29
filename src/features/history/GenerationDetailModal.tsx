@@ -738,7 +738,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                         转入导演台
                       </Button>
                     )}
-                    {record.taskKind !== 'export' && (
+                    {record.taskKind !== 'export' && record.taskKind !== 'mv' && (
                       <Button
                         size="sm"
                         variant="accent"

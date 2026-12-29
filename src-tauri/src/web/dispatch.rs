@@ -304,12 +304,10 @@ async fn dispatch_command(state: &AppState, cmd: &str, args: Value) -> AppResult
         "delete_model_file" => invoke_void!(state, args, ops::delete_model_file, { dest_rel: String }),
         "get_models_storage_summary" => to_val(ops::get_models_storage_summary(state).await?),
 
-        // 整合包增强层：教程/旧版工具箱/本地提示词优化
+        // 整合包增强层：教程/配音与 MV/本地提示词优化
         "get_kit_status" => to_val(ops::get_kit_status(state).await?),
-        "launch_legacy_desktop" => {
-            ops::launch_legacy_desktop(state).await?;
-            Ok(Value::Null)
-        }
+        "list_studio_media" => to_val(ops::list_studio_media(state).await?),
+        "run_studio_media" => invoke_ret!(state, args, ops::run_studio_media, { request: ops::StudioMediaRequest }),
         "optimize_prompt" => invoke_ret!(state, args, ops::optimize_prompt, {
             prompt: String,
             #[serde(default)] action: Option<String>,

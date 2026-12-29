@@ -30,7 +30,7 @@ import type {
 } from '@/shared/types/director'
 
 export type AppViewMode = 'home' | 'project'
-export type HomeSection = 'projects' | 'quick' | 'history' | 'models' | 'settings' | 'about'
+export type HomeSection = 'projects' | 'quick' | 'audio' | 'history' | 'models' | 'settings' | 'about'
 
 export interface ToastItem {
   id: string

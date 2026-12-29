@@ -8,7 +8,6 @@ import {
   IconCloudDownload,
   IconCopy,
   IconExternalLink,
-  IconMicrophone,
   IconRefresh,
   IconSparkles,
   IconX
@@ -56,7 +55,7 @@ const FALLBACK_TUTORIALS: KitTutorial[] = [
 ]
 
 export function MissingModelsBanner() {
-  const inModels = useStudioStore((s) => s.viewMode === 'home' && s.homeSection === 'models')
+  const inModels = useStudioStore((s) => s.viewMode === 'home' && (s.homeSection === 'models' || s.homeSection === 'audio'))
   const goHome = useStudioStore((s) => s.goHome)
   const doctor = useStudioStore((s) => s.doctor)
   const refreshDoctor = useStudioStore((s) => s.refreshDoctor)
@@ -296,15 +295,15 @@ export function TutorialsModal({
                     : `未检测到 models\\llm 模型或 llama-server，请从夸克网盘下载`}
                 </li>
                 <li className="flex items-center gap-2">
-                  {kit?.legacyDesktopReady ? (
+                  {kit?.audio?.runtime ? (
                     <IconCheck className="size-4 text-emerald-500" />
                   ) : (
                     <IconAlertTriangle className="size-4 text-amber-500" />
                   )}
-                  旧版配音 / 音色克隆 / MV 工具箱：
-                  {kit?.legacyDesktopReady
-                    ? '已就绪，可从左侧「配音 / MV 工具箱」打开'
-                    : '未检测到 TelaDesktop 文件夹'}
+                  本地音频引擎：
+                  {kit?.audio?.runtime
+                    ? '已就绪，可在「配音与 MV」中检查所需模型'
+                    : '未检测到 tools/audio 下的音频引擎'}
                 </li>
               </ul>
             )}
@@ -568,43 +567,5 @@ export function PromptOptimizeButton({
           document.body
         )}
     </>
-  )
-}
-
-export function LegacyDesktopButton({ compact = false }: { compact?: boolean }) {
-  const pushToast = useStudioStore((s) => s.pushToast)
-  const [busy, setBusy] = useState(false)
-
-  const launch = async () => {
-    setBusy(true)
-    try {
-      await telaApi.launchLegacyDesktop()
-      pushToast('success', '正在打开旧版配音 / MV 工具箱…')
-    } catch (err) {
-      pushToast('error', String(err).replace(/^Error:\s*/, ''))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  if (compact) {
-    return (
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => void launch()}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-xs font-medium text-muted-foreground transition hover:bg-[var(--studio-surface-2)]/60 hover:text-foreground cursor-pointer disabled:opacity-50"
-      >
-        <IconMicrophone className="size-4" />
-        {busy ? '正在打开…' : '配音 / MV 工具箱（旧版）'}
-      </button>
-    )
-  }
-
-  return (
-    <Button size="sm" variant="secondary" disabled={busy} onClick={() => void launch()}>
-      <IconMicrophone className="size-4" />
-      {busy ? '正在打开…' : '打开旧版配音 / MV 工具箱'}
-    </Button>
   )
 }

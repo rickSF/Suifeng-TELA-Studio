@@ -173,7 +173,8 @@ pub fn run() {
             commands::delete_generation_records,
             commands::clear_failed_generation_records,
             commands::get_kit_status,
-            commands::launch_legacy_desktop,
+            commands::list_studio_media,
+            commands::run_studio_media,
             commands::optimize_prompt,
         ])
         .build(context)

@@ -8,6 +8,7 @@ import {
   IconFolderOpen,
   IconHistory,
   IconInfoCircle,
+  IconMicrophone,
   IconMovie,
   IconPlus,
   IconSettings,
@@ -25,7 +26,8 @@ import { GenerationHistoryView } from '@/features/history/GenerationHistoryView'
 import { ModelCenterView } from '@/features/models/ModelCenterView'
 import { SettingsView } from '@/features/settings/SettingsView'
 import { AboutView } from '@/features/about/AboutView'
-import { LegacyDesktopButton, TutorialsModal } from '@/features/kit/KitUi'
+import { StudioMediaView } from '@/features/kit/StudioMediaView'
+import { TutorialsModal } from '@/features/kit/KitUi'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { resolveGpuDisplayState } from '@/shared/lib/gpuStatus'
 import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
@@ -41,6 +43,7 @@ interface Props {
 const SECTION_LABELS: Record<HomeSection, string> = {
   projects: '项目工作空间',
   quick: '快速创作工作坊',
+  audio: '配音与 MV',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -100,6 +103,11 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
       key: 'quick',
       label: '快速创作',
       icon: <IconBolt className="size-5" />
+    },
+    {
+      key: 'audio',
+      label: '配音与 MV',
+      icon: <IconMicrophone className="size-5" />
     },
     {
       key: 'history',
@@ -210,7 +218,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
               })}
             </nav>
 
-            {/* 整合包增强入口：教程与旧版配音/MV 工具箱 */}
+            {/* 整合包增强入口：教程 */}
             <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-3">
               <button
                 type="button"
@@ -223,9 +231,6 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
                   飞书 + B站
                 </span>
               </button>
-              <div className="px-1.5">
-                <LegacyDesktopButton compact />
-              </div>
             </div>
           </div>
 
@@ -306,6 +311,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         <main className="flex min-w-0 flex-1 overflow-hidden">
           {homeSection === 'projects' && <ProjectsHomeView onOpenCreateDialog={openCreateDialog} />}
           {homeSection === 'quick' && <QuickCreateView />}
+          <StudioMediaView active={homeSection === 'audio'} />
           {homeSection === 'history' && <GenerationHistoryView />}
           {homeSection === 'models' && <ModelCenterView />}
           {homeSection === 'settings' && <SettingsView theme={theme} onSetTheme={onSetTheme} />}

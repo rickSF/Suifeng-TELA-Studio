@@ -1,10 +1,4 @@
-//! 整合包增强层：吸收 TelaDesktop 优势并保持可升级隔离。
-//!
-//! - `kit-config.json`：教程链接、夸克网盘地址、旧版工具箱/本地 LLM 路径，升级时只改配置；
-//! - `get_kit_status`：前端展示教程/工具入口与可用状态；
-//! - `launch_legacy_desktop`：从 Studio 一键打开旧版 TelaDesktop（配音/音色克隆/MV 工具箱）；
-//! - `optimize_prompt`：复用 models/llm 的本地 GGUF 模型做提示词扩写/润色/中译英，
-//!   渲染前自动释放显存，避免 16G 显卡与 TELA 引擎抢显存。
+//! 教程配置、Studio 音频状态与本地提示词优化。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -38,7 +32,6 @@ pub struct KitTutorial {
 struct KitManifest {
     quark_url: Option<String>,
     tutorials: Option<Vec<KitTutorial>>,
-    legacy_desktop: Option<String>,
     llama_server: Option<String>,
     llm_model: Option<String>,
     llm_mmproj: Option<String>,
@@ -50,8 +43,7 @@ pub struct KitStatus {
     pub root_dir: String,
     pub quark_url: String,
     pub tutorials: Vec<KitTutorial>,
-    pub legacy_desktop_ready: bool,
-    pub legacy_desktop_path: Option<String>,
+    pub audio: super::studio_media::AudioStatus,
     pub llama_ready: bool,
     pub llama_server_path: Option<String>,
     pub llm_model_path: Option<String>,
@@ -119,16 +111,6 @@ fn resolve_manifest_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn find_legacy_desktop(root: &Path, manifest: &KitManifest) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = manifest.legacy_desktop.as_deref() {
-        candidates.push(resolve_manifest_path(root, p));
-    }
-    candidates.push(root.join("TelaDesktop").join("TelaDesktop.exe"));
-    candidates.push(root.join("legacy").join("TelaDesktop.exe"));
-    candidates.into_iter().find(|p| p.is_file())
-}
-
 fn find_llama_server(root: &Path, manifest: &KitManifest) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = manifest.llama_server.as_deref() {
@@ -138,7 +120,6 @@ fn find_llama_server(root: &Path, manifest: &KitManifest) -> Option<PathBuf> {
     let exe = "llama-server.exe";
     #[cfg(not(windows))]
     let exe = "llama-server";
-    candidates.push(root.join("TelaDesktop").join("data").join("tools").join("llama").join(exe));
     candidates.push(root.join("tools").join("llama").join(exe));
     candidates.push(root.join("runtime").join("llama").join(exe));
     candidates.into_iter().find(|p| p.is_file())
@@ -210,7 +191,6 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
         .clone()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_tutorials);
-    let legacy = find_legacy_desktop(root, &manifest);
     let llama = find_llama_server(root, &manifest);
     let (model, mmproj) = find_llm_files(root, &state.paths.models_dir, &manifest);
     Ok(KitStatus {
@@ -220,8 +200,7 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
             .clone()
             .unwrap_or_else(|| DEFAULT_QUARK_URL.to_string()),
         tutorials,
-        legacy_desktop_ready: legacy.is_some(),
-        legacy_desktop_path: legacy.map(|p| p.to_string_lossy().to_string()),
+        audio: super::studio_media::status(&state.paths),
         llama_ready: llama.is_some() && model.is_some(),
         llama_server_path: llama.map(|p| p.to_string_lossy().to_string()),
         llm_model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -232,65 +211,6 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
             .map(|n| n.to_string_lossy().to_string()),
         llm_dir: state.paths.models_dir.join("llm").to_string_lossy().to_string(),
     })
-}
-
-pub async fn launch_legacy_desktop(state: &AppState) -> AppResult<()> {
-    let root = &state.paths.root_dir;
-    let manifest = load_manifest(root);
-    let exe = find_legacy_desktop(root, &manifest).ok_or_else(|| {
-        AppError::msg(
-            "未找到旧版工具箱（TelaDesktop）。请确认整合包根目录存在 TelaDesktop\\TelaDesktop.exe，或从夸克网盘下载完整整合包。",
-        )
-    })?;
-    // 释放本地 LLM 占用的显存，再交给旧版工具箱启动。
-    let _guard = state.render_ctrl.acquire_gpu("启动旧版工具箱").await;
-    if state.supervisor.connection_info().await.is_some() {
-        state.supervisor.free_vram().await?;
-    }
-
-    let legacy_dir = exe.parent().unwrap_or(root);
-    #[cfg(windows)]
-    {
-        let setup = legacy_dir.join("portable-setup.ps1");
-        if setup.is_file() {
-            let result = crate::process::silent_tokio_cmd("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(setup).arg("-Root").arg(root)
-                .env("TELA_MODELS", &state.paths.models_dir)
-                .output().await.map_err(|e| AppError::msg(format!("无法初始化旧版工具箱：{e}")))?;
-            if result.status.code() == Some(10) {
-                return Err(AppError::msg("旧版工具箱已在运行，请切换至已打开的窗口。"));
-            }
-            if !result.status.success() {
-                return Err(AppError::msg(format!("旧版便携配置初始化失败：{}", String::from_utf8_lossy(&result.stderr))));
-            }
-        }
-    }
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(legacy_dir);
-    cmd.env("TELA_DATA_DIR", root.join("TelaDesktop").join("data"));
-    cmd.env("TELA_ENGINE_DIR", root.join("bin"));
-    cmd.env("TELA_MODELS", &state.paths.models_dir);
-    cmd.env("TELA_CACHE", root.join("cache"));
-    cmd.env("TELA_SPILL_DIR", root.join("cache").join("spill"));
-    cmd.env("TELA_OUTPUT_DIR", root.join("output"));
-    cmd.env("COMFYUI_MODELS", "off");
-    let mut path_entries: Vec<PathBuf> = vec![legacy_dir.to_path_buf(), root.join("ffmpeg")];
-    if let Some(p) = std::env::var_os("PATH") {
-        path_entries.extend(std::env::split_paths(&p));
-    }
-    if let Ok(joined) = std::env::join_paths(&path_entries) {
-        cmd.env("PATH", joined);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.spawn()
-        .map_err(|e| AppError::msg(format!("启动旧版工具箱失败: {e}")))?;
-    Ok(())
 }
 
 struct LlamaRuntime {
@@ -621,7 +541,7 @@ pub async fn optimize_prompt(
     })
 }
 
-/// 渲染/启动引擎前释放本地提示词模型显存（对齐 TelaDesktop 的 unloadBeforeRender）。
+/// 渲染/启动引擎前释放本地提示词模型显存。
 pub async fn release_before_gpu_work() {
     stop_llama().await;
 }

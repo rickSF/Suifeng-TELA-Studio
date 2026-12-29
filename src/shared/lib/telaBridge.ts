@@ -50,14 +50,29 @@ export interface KitStatus {
   rootDir: string
   quarkUrl: string
   tutorials: KitTutorial[]
-  legacyDesktopReady: boolean
-  legacyDesktopPath: string | null
+  audio: { runtime: boolean; clone: boolean; asr: boolean; align: boolean; ffmpeg: boolean }
   llamaReady: boolean
   llamaServerPath: string | null
   llmModelPath: string | null
   llmMmprojPath: string | null
   llmModelName: string | null
   llmDir: string
+}
+
+export interface StudioMediaRequest {
+  action: 'clone' | 'asr' | 'mv'
+  source: string
+  text?: string
+  clips?: string[]
+  layout?: '16:9' | '9:16' | '1:1'
+}
+
+export interface StudioMediaResult {
+  action: StudioMediaRequest['action']
+  createdAt: number
+  file: string
+  subtitle: string | null
+  text: string
 }
 
 export interface PromptOptimizeRequest {
@@ -227,6 +242,7 @@ const LONG_RUNNING_WEB_CMDS = new Set([
   'download_model_pack',
   'download_model_file',
   'detect_video_scenes',
+  'run_studio_media',
   'optimize_prompt'
 ])
 
@@ -814,9 +830,11 @@ export const telaApi = {
     rpcInvoke<number>('delete_generation_records', { recordIds, deleteFile }),
   clearFailedGenerationRecords: () => rpcInvoke<number>('clear_failed_generation_records'),
 
-  // 整合包增强层（教程 / 旧版配音工具箱 / 本地提示词 AI 优化）
+  // 整合包增强层（教程 / 配音与 MV / 本地提示词 AI 优化）
   getKitStatus: () => rpcInvoke<KitStatus>('get_kit_status'),
-  launchLegacyDesktop: () => rpcInvoke<void>('launch_legacy_desktop'),
+  listStudioMedia: () => rpcInvoke<StudioMediaResult[]>('list_studio_media'),
+  runStudioMedia: (request: StudioMediaRequest) =>
+    rpcInvoke<StudioMediaResult>('run_studio_media', { request }),
   optimizePrompt: (request: PromptOptimizeRequest) =>
     rpcInvoke<PromptOptimizeResponse>('optimize_prompt', {
       prompt: request.prompt,

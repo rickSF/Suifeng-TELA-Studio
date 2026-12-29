@@ -28,6 +28,7 @@ export type StudioRoute =
 const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
   'projects',
   'quick',
+  'audio',
   'history',
   'models',
   'settings',
@@ -37,6 +38,7 @@ const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
 const SECTION_TITLES: Record<HomeSection, string> = {
   projects: '全部项目',
   quick: '快速创作',
+  audio: '配音与 MV',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -80,7 +82,7 @@ export function parseStudioRoute(): StudioRoute {
     }
   }
 
-  // /, /projects, /quick, /history, /models, /settings, /about
+  // /, /projects, /quick, /audio, /history, /models, /settings, /about
   const seg = cleanPath.replace(/^\/+/, '').split('/')[0] || 'projects'
   const homeSection: HomeSection = HOME_SECTIONS.has(seg as HomeSection)
     ? (seg as HomeSection)

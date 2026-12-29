@@ -1,6 +1,7 @@
 //! 平台无关核心命令层（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一套业务入口）
 
 mod kit;
+mod studio_media;
 mod models;
 mod project;
 mod quick;
@@ -131,7 +132,8 @@ pub struct ServerDirListing {
 
 /// 平台无关的核心命令实现（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一份业务代码）
 pub mod ops {
-    pub use super::kit::{get_kit_status, launch_legacy_desktop, optimize_prompt};
+    pub use super::studio_media::{list_studio_media, run_studio_media, StudioMediaRequest};
+    pub use super::kit::{get_kit_status, optimize_prompt};
     pub use super::models::*;
     pub use super::project::*;
     pub use super::quick::*;

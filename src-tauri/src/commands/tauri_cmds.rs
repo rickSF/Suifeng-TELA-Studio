@@ -4,6 +4,7 @@ use tauri::State;
 
 use crate::commands::{
     kit::{KitStatus, PromptOptimizeResponse},
+    studio_media::{StudioMediaRequest, StudioMediaResult},
     ops, AppState, BootstrapInfo, CleanupCachesResult, HistoryAssetItem, ImportedMediaResponse,
     LicenseBundle, ProbedAudioInfo, ServerDirListing, StorageDiagnostics,
 };
@@ -502,8 +503,13 @@ pub async fn get_kit_status(state: State<'_, AppState>) -> AppResult<KitStatus> 
 }
 
 #[tauri::command]
-pub async fn launch_legacy_desktop(state: State<'_, AppState>) -> AppResult<()> {
-    ops::launch_legacy_desktop(&state).await
+pub async fn list_studio_media(state: State<'_, AppState>) -> AppResult<Vec<StudioMediaResult>> {
+    ops::list_studio_media(&state).await
+}
+
+#[tauri::command]
+pub async fn run_studio_media(state: State<'_, AppState>, request: StudioMediaRequest) -> AppResult<StudioMediaResult> {
+    ops::run_studio_media(&state, request).await
 }
 
 #[tauri::command]
