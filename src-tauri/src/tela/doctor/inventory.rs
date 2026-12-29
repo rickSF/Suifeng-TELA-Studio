@@ -360,7 +360,9 @@ fn walk_safetensors(dir: &Path, depth: usize, out: &mut HashSet<String>) {
             if p.is_dir() {
                 walk_safetensors(&p, depth + 1, out);
             } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.to_ascii_lowercase().ends_with(".safetensors") {
+                if name.to_ascii_lowercase().ends_with(".safetensors")
+                    && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
                     out.insert(name.to_string());
                 }
             }

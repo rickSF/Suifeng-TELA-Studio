@@ -372,9 +372,9 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
             <Card>
               <CardContent className="p-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <div className="text-[15px] font-semibold text-foreground">模型下载线路偏好</div>
+                  <div className="text-[15px] font-semibold text-foreground">模型直连下载偏好</div>
                   <div className="mt-0.5 text-xs text-muted-foreground">
-                    国内网络优先推荐 ModelScope 高速直连，自动支持断点续传与失败回退
+                    模型中心优先提供夸克网盘。选择直连下载时使用此线路，支持断点续传和失败回退。
                   </div>
                 </div>
                 <Select

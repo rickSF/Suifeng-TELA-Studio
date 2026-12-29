@@ -22,7 +22,7 @@ import {
   type KitTutorial
 } from '@/shared/lib/telaBridge'
 
-const DEFAULT_QUARK = 'https://pan.quark.cn/s/8d8d11832367'
+export const DEFAULT_QUARK = 'https://pan.quark.cn/s/8d8d11832367'
 
 const FALLBACK_TUTORIALS: KitTutorial[] = [
   {
@@ -56,6 +56,8 @@ const FALLBACK_TUTORIALS: KitTutorial[] = [
 ]
 
 export function MissingModelsBanner() {
+  const inModels = useStudioStore((s) => s.viewMode === 'home' && s.homeSection === 'models')
+  const goHome = useStudioStore((s) => s.goHome)
   const doctor = useStudioStore((s) => s.doctor)
   const refreshDoctor = useStudioStore((s) => s.refreshDoctor)
   const refreshModels = useStudioStore((s) => s.refreshModels)
@@ -85,7 +87,7 @@ export function MissingModelsBanner() {
   }, [doctor])
   const missing = [...new Set(groups.flatMap(g => g.files))]
   const shown = groups.find(g => g.name === filter)?.files ?? missing
-  if (hidden || !doctor || !missing.length) return null
+  if (hidden || inModels || !doctor || !missing.length) return null
 
   const handleRefresh = async () => {
     setBusy(true)
@@ -105,7 +107,7 @@ export function MissingModelsBanner() {
             <IconAlertTriangle className="mt-0.5 size-4.5 shrink-0 text-amber-500" />
             <div className="min-w-0">
               <div className="font-semibold text-foreground">
-                按用途补齐模型 · 共缺 {missing.length} 个文件
+                按需补充模型 · {missing.length} 个文件可选
               </div>
               <div className="my-2 flex flex-wrap gap-1" aria-label="按用途检查模型">
                 {[{ name: '全部', files: missing }, ...groups].map(({ name, files }) => (
@@ -142,7 +144,10 @@ export function MissingModelsBanner() {
             onClick={() => void telaApi.openExternalUrl(quarkUrl)}
           >
             <IconCloudDownload className="size-3.5" />
-            打开夸克网盘下载
+            夸克网盘下载（推荐）
+          </Button>
+          <Button size="xs" variant="secondary" onClick={() => void goHome('models')}>
+            其他下载源
           </Button>
           <Button size="xs" variant="secondary" disabled={busy} onClick={() => void handleRefresh()}>
             <IconRefresh className={`size-3.5 ${busy ? 'animate-spin' : ''}`} />

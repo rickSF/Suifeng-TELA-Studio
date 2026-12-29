@@ -462,6 +462,7 @@ export interface ModelFileSpec {
   modelscopeUrl?: string | null
   installed: boolean
   installedLocation: string | null
+  reusableName?: string | null
   isExternal?: boolean
 }
 

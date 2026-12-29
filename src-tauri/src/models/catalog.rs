@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::storage::find_installed_file;
 use crate::paths::{AppConfig, AppPaths};
+use crate::tela::doctor::{scan_model_inventory, ModelInventory};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +21,9 @@ pub struct ModelFileSpec {
     pub hf_rev: String,
     pub installed: bool,
     pub installed_location: Option<String>,
+    /// Existing weight for the same role. It is not the exact catalog file.
+    #[serde(default)]
+    pub reusable_name: Option<String>,
     #[serde(default)]
     pub is_external: bool,
 }
@@ -69,7 +73,42 @@ fn file_spec(
         hf_rev: hf_rev.into(),
         installed: false,
         installed_location: None,
+        reusable_name: None,
         is_external: false,
+    }
+}
+
+impl ModelFileSpec {
+    /// Whole packs fill gaps only. A user may still explicitly request a specific precision.
+    pub fn should_download(&self, only_file_id: Option<&str>) -> bool {
+        !self.installed && match only_file_id {
+            Some(id) => self.id == id,
+            None => self.reusable_name.is_none(),
+        }
+    }
+}
+
+// Match the same roles used by the quick creation engine. Don't infer that a
+// particular quantization, specialized adapter or NVFP4 checkpoint is present.
+fn reusable_weight(id: &str, inv: &ModelInventory) -> Option<String> {
+    let find = |list: &[String], pattern: &str| {
+        list.iter()
+            .find(|n| n.to_ascii_lowercase().replace(['-', '_'], "").contains(pattern))
+            .cloned()
+    };
+    match id {
+        "ref2va_int4" | "ref2va_int8" => inv.default_ref2va.clone(),
+        "fl2va_int4" | "fl2va_int8" => inv.default_fl2va.clone(),
+        "qwen3vl_int4" | "qwen3vl_int8" => find(&inv.text_encoders, "qwen3vl32b"),
+        "vae_video_int8" if inv.has_video_vae => find(&inv.vaes, "minimaxh3videovaeint8"),
+        "vae_audio" if inv.has_audio_vae => find(&inv.vaes, "minimaxh3audiovae"),
+        "preview_tae" => find(&inv.vaes, "taeh3decoderint8"),
+        "h3_image_int4" | "h3_image_int8" => inv.default_h3_image.clone(),
+        "ostris_image_vae" if inv.has_image_vae => find(&inv.vaes, "h3imagevae"),
+        "ideogram_4_6_int8" => inv.default_ideogram.clone(),
+        "qwen3vl_8b_int8" => find(&inv.text_encoders, "qwen3vl8b"),
+        "flux2_vae" => find(&inv.vaes, "flux2vae"),
+        _ => None,
     }
 }
 
@@ -779,6 +818,7 @@ pub fn build_model_packs(
         ),
     ];
 
+    let inventory = scan_model_inventory(paths, cfg);
     raw_packs
         .into_iter()
         .map(|(id, title, subtitle, badge, cat, min_vram, mut files)| {
@@ -791,6 +831,8 @@ pub fn build_model_packs(
                     f.installed_location = Some(loc);
                     f.is_external = is_ext;
                     installed_bytes += f.bytes;
+                } else {
+                    f.reusable_name = reusable_weight(&f.id, &inventory);
                 }
             }
             let installed = files.iter().all(|f| f.installed);
@@ -804,10 +846,64 @@ pub fn build_model_packs(
                 total_bytes,
                 installed_bytes,
                 installed,
-                recommended: id == recommended_pack_id || id == "turbo_loras",
+                recommended: (id == recommended_pack_id || id == "turbo_loras")
+                    && files.iter().any(|f| f.should_download(None))
+                    && !(cat == "core" && inventory.video_ready)
+                    && !(id == "turbo_loras" && inventory.default_ref2va_turbo.is_some()),
                 files,
             }
         })
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn exact_files_and_reused_weights_have_separate_download_rules() {
+        let mut paths = AppPaths::discover().unwrap();
+        let root = std::env::temp_dir().join(format!("tela-catalog-{}", uuid::Uuid::new_v4()));
+        paths.models_dir = root.join("models");
+        let cfg = AppConfig {
+            comfyui_models_dir: Some(root.join("shared").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let write = |rel: &str, contents: &[u8]| {
+            let file = root.join(rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents).unwrap();
+        };
+        write("models/diffusion_models/minimax_h3_hybrid_fl2va_ref2va_b25-49.safetensors", b"hybrid");
+        write("models/diffusion_models/minimax_h3_image_pruned_bf16.safetensors", b"image");
+        write("shared/clip/qwen3vl_8b_int8_convrot.safetensors", b"ideogram");
+        write("models/text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors", b"");
+        let packs = build_model_packs(&paths, &cfg, "video_core_int4");
+        let core = packs.iter().find(|p| p.id == "video_core_int4").unwrap();
+        let main = &core.files[0];
+        assert!(!main.installed && !main.should_download(None));
+        assert!(main.reusable_name.as_deref().unwrap().contains("hybrid"));
+        assert!(main.should_download(Some("ref2va_int4")));
+        assert!(!main.should_download(Some("qwen3vl_int4")));
+        assert!(core.files[1].should_download(None)); // 8B cannot replace 32B
+        write("shared/clip/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", b"32b");
+        write("models/vae/minimax_h3_video_vae_int8_convrot.safetensors", b"video");
+        write("models/vae/minimax_h3_audio_vae_fp32.safetensors", b"audio");
+        write("models/vae/minimax_h3_image_vae_fp16.safetensors", b"image");
+        write("models/vae_approx/taeh3_decoder_int8.safetensors", b"preview");
+        let packs = build_model_packs(&paths, &cfg, "video_core_int4");
+        for id in ["video_core_int4", "video_core_int8", "video_fl2va_int8", "image_h3_16mp_int8"] {
+            let pack = packs.iter().find(|p| p.id == id).unwrap();
+            assert!(!pack.recommended && !pack.installed);
+            assert!(!pack.files.iter().any(|f| f.should_download(None)), "{id}");
+        }
+        let int8 = packs.iter().find(|p| p.id == "video_core_int8").unwrap();
+        assert!(int8.files[1].installed && int8.files[1].is_external);
+        assert!(!int8.files[1].should_download(Some("qwen3vl_int8")));
+        let ideo = packs.iter().find(|p| p.id == "image_ideogram_int8").unwrap();
+        assert!(ideo.files[0].should_download(None));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

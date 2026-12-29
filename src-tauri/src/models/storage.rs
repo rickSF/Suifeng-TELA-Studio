@@ -16,10 +16,37 @@ pub struct ModelsStorageSummary {
 }
 
 
+fn nonempty_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+fn shared_model_path(root: &Path, target: &Path) -> bool {
+    let mut current = Some(target);
+    while let Some(p) = current {
+        if let Ok(meta) = p.symlink_metadata() {
+            if meta.is_symlink() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return true; // directory junction or another Windows reparse point
+                }
+            }
+        }
+        if p == root {
+            break;
+        }
+        current = p.parent();
+    }
+    false
+}
+
 pub(crate) fn find_installed_file(paths: &AppPaths, cfg: &AppConfig, dest_rel: &str) -> Option<(String, bool)> {
     let primary = paths.models_dir.join(dest_rel);
-    if primary.is_file() {
-        return Some((primary.to_string_lossy().to_string(), false));
+    if nonempty_file(&primary) {
+        return Some((primary.to_string_lossy().to_string(), shared_model_path(&paths.models_dir, &primary)));
     }
     if let Some(cm) = cfg
         .comfyui_models_dir
@@ -29,7 +56,7 @@ pub(crate) fn find_installed_file(paths: &AppPaths, cfg: &AppConfig, dest_rel: &
     {
         let root = PathBuf::from(cm);
         let direct = root.join(dest_rel);
-        if direct.is_file() {
+        if nonempty_file(&direct) {
             return Some((direct.to_string_lossy().to_string(), true));
         }
         // 也检查同文件名落在 ComfyUI 常见同义子目录下（如 unet / clip / SEEDVR2 / model_patches）
@@ -48,7 +75,7 @@ pub(crate) fn find_installed_file(paths: &AppPaths, cfg: &AppConfig, dest_rel: &
                 "SEEDVR2",
             ] {
                 let candidate = root.join(alt_sub).join(fname);
-                if candidate.is_file() {
+                if nonempty_file(&candidate) {
                     return Some((candidate.to_string_lossy().to_string(), true));
                 }
             }
@@ -64,6 +91,9 @@ pub fn delete_local_model_file(paths: &AppPaths, dest_rel: &str) -> AppResult<()
         return Err(AppError::msg("非法的模型相对路径"));
     }
     let target = paths.models_dir.join(&cleaned);
+    if shared_model_path(&paths.models_dir, &target) {
+        return Err(AppError::msg("该模型位于共享目录，已禁止从模型中心删除。"));
+    }
     if !target.is_file() {
         return Err(AppError::msg("本地模型目录中未找到该文件（外部复用目录文件受保护，不会删除）"));
     }

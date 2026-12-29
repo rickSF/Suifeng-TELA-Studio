@@ -133,7 +133,7 @@ impl ModelDownloadManager {
         let pending: Vec<&ModelFileSpec> = pack
             .files
             .iter()
-            .filter(|f| !f.installed && only_file_id.map_or(true, |fid| f.id == fid))
+            .filter(|f| f.should_download(only_file_id))
             .collect();
         let total_files = pending.len();
         if total_files == 0 {

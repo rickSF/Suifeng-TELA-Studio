@@ -37,13 +37,15 @@ import {
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog'
+import { DEFAULT_QUARK } from '@/features/kit/KitUi'
+import { kitModels } from '@/features/kit/models'
 import { BRAND_CONFIG } from '@/shared/constants/brand'
 import { ServerFolderDialog } from '@/components/studio/ServerFolderDialog'
 import { formatBytes } from '@/shared/lib/directorHelpers'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
-import type { ModelFileSpec, ModelsStorageSummary } from '@/shared/types/director'
+import type { ModelFileSpec, ModelPackInfo, ModelsStorageSummary } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 type PackFilter = 'all' | 'core' | 'image' | 'turbo' | 'upscale' | 'editing' | 'installed'
@@ -58,6 +60,9 @@ const VALID_PACK_FILTERS: ReadonlySet<PackFilter> = new Set([
   'editing',
   'installed'
 ])
+
+const needsDownload = (f: ModelFileSpec) => !f.installed && !f.reusableName
+const isCovered = (p: ModelPackInfo) => !p.files.some(needsDownload)
 
 export const ModelCenterView: React.FC = () => {
   const doctor = useStudioStore((s) => s.doctor)
@@ -94,6 +99,51 @@ export const ModelCenterView: React.FC = () => {
   const [deleting, setDeleting] = useState(false)
   const [folderPickerOpen, setFolderPickerOpen] = useState(false)
   const isDesktop = isTauriRuntime()
+  const [quarkUrl, setQuarkUrl] = useState(DEFAULT_QUARK)
+  const [choice, setChoice] = useState<{ pack: ModelPackInfo; file?: ModelFileSpec } | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [directSource, setDirectSource] = useState('modelscope')
+  const requested = choice?.file ? [choice.file] : choice?.pack.files.filter(needsDownload) ?? []
+
+  useEffect(() => {
+    void telaApi.getKitStatus().then(s => setQuarkUrl(s.quarkUrl || DEFAULT_QUARK)).catch(() => {})
+  }, [])
+
+  const chooseSource = async (packId: string, fileId?: string) => {
+    setChecking(true)
+    try {
+      // Also catch files copied into models since the page was opened.
+      const pack = (await telaApi.listModelPacks()).find(p => p.id === packId)
+      const file = pack?.files.find(f => f.id === fileId)
+      if (!pack || (fileId ? !file || file.installed : isCovered(pack))) {
+        await handleRefreshAll()
+        return
+      }
+      setDirectSource(config?.downloadMirror || 'modelscope')
+      setChoice({ pack, file })
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  const startDirect = async () => {
+    if (!choice || checking) return
+    setChecking(true)
+    try {
+      if (directSource !== config?.downloadMirror) {
+        await saveConfig({ downloadMirror: directSource }, { skipEngineRestart: true })
+      }
+      setChoice(null)
+      if (choice.file) void downloadPackFile(choice.pack.id, choice.file.id)
+      else void downloadPack(choice.pack.id)
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setChecking(false)
+    }
+  }
 
   const loadStorage = async () => {
     try {
@@ -171,14 +221,14 @@ export const ModelCenterView: React.FC = () => {
     const kw = search.trim().toLowerCase()
     return modelPacks.filter((p) => {
       if (filter !== 'all' && p.category !== filter) return false
-      if (onlyMissing && p.installed) return false
+      if (onlyMissing && isCovered(p)) return false
       if (kw) {
         const hitPack =
           p.title.toLowerCase().includes(kw) ||
           p.subtitle.toLowerCase().includes(kw) ||
           p.badge.toLowerCase().includes(kw) ||
           p.files.some(
-            (f) => f.label.toLowerCase().includes(kw) || f.destRel.toLowerCase().includes(kw)
+            (f) => f.label.toLowerCase().includes(kw) || f.destRel.toLowerCase().includes(kw) || f.reusableName?.toLowerCase().includes(kw)
           )
         if (!hitPack) return false
       }
@@ -188,12 +238,13 @@ export const ModelCenterView: React.FC = () => {
 
   const readinessItems = useMemo(() => {
     const inv = doctor?.inventory
+    const missing = inv && kitModels(inv)
     return [
       { label: '视频主模型', ok: Boolean(inv?.hasRef2va || inv?.hasFl2va || inv?.hasFasth3) },
       { label: '文本编码器', ok: Boolean(inv?.hasTextEncoder) },
       { label: '音视频解码', ok: Boolean(inv?.hasVideoVae && inv?.hasAudioVae) },
       { label: '极速加速', ok: Boolean(inv?.defaultRef2vaTurbo || inv?.defaultFl2vaTurbo || inv?.hasPih3) },
-      { label: '图片创作', ok: Boolean(inv?.hasIdeogram || inv?.hasH3Image || inv?.hasImageVae) },
+      { label: '图片创作', ok: Boolean(missing && (!missing.h3.length || !missing.ideogram.length)) },
       { label: '高清放大', ok: Boolean(inv?.hasRelayvsr || inv?.hasRelayvsrX4 || inv?.hasSeedvr2) },
       { label: '编辑控图', ok: Boolean(inv?.hasViggleRemake || inv?.hasControlnet) }
     ]
@@ -233,25 +284,10 @@ export const ModelCenterView: React.FC = () => {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">模型中心</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              覆盖 TELA 全部生态模型组，支持整组一键补齐、单文件按需下载与外部目录零复制复用
+              优先复用本机模型。不同精度是可选方案，按需下载即可。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Select
-              value={config?.downloadMirror || 'modelscope'}
-              onValueChange={(v) => void saveConfig({ downloadMirror: v })}
-            >
-              <SelectTrigger className="w-48 h-9.5 rounded-full bg-[var(--studio-surface)]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectItem value="modelscope">国内高速源 (ModelScope)</SelectItem>
-                  <SelectItem value="hf-mirror">HF 镜像站 (hf-mirror)</SelectItem>
-                  <SelectItem value="huggingface">官方源 (HuggingFace)</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
             {paths?.modelsDir && (
               <Button
                 variant="secondary"
@@ -484,7 +520,7 @@ export const ModelCenterView: React.FC = () => {
                     : 'border-[var(--studio-border)] bg-[var(--studio-surface)] text-muted-foreground hover:text-foreground'
                 )}
               >
-                仅看未安装
+                仅看可补充
               </button>
             </div>
           )}
@@ -553,8 +589,10 @@ export const ModelCenterView: React.FC = () => {
                 dl && dl.totalBytes > 0
                   ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
                   : 0
-              const installedCount = pack.files.filter((f) => f.installed).length
-              const missingBytes = Math.max(0, pack.totalBytes - pack.installedBytes)
+              const missingFiles = pack.files.filter(needsDownload)
+              const ready = missingFiles.length === 0
+              const installedCount = pack.files.length - missingFiles.length
+              const missingBytes = missingFiles.reduce((sum, f) => sum + f.bytes, 0)
               const hasFastMirror = pack.files.some((f) => Boolean(f.modelscopeUrl))
 
               return (
@@ -562,7 +600,7 @@ export const ModelCenterView: React.FC = () => {
                   key={pack.id}
                   className={cn(
                     'flex flex-col justify-between transition-all',
-                    pack.recommended && !pack.installed && 'border-[var(--studio-accent)]/60 shadow-sm'
+                    pack.recommended && !ready && 'border-[var(--studio-accent)]/60 shadow-sm'
                   )}
                 >
                   <CardHeader className="pb-3">
@@ -571,19 +609,21 @@ export const ModelCenterView: React.FC = () => {
                         <CardTitle className="text-[16px]">{pack.title}</CardTitle>
                         <Badge variant="secondary">{pack.badge}</Badge>
                         {pack.recommended && <Badge variant="accent">本机推荐</Badge>}
-                        {pack.installed && (
+                        {ready && (
                           <Badge variant="success">
                             <IconCircleCheck className="size-3.5" />
-                            已就绪
+                            {pack.installed ? '已安装' : '本机可用'}
                           </Badge>
                         )}
                       </div>
                       <span className="shrink-0 font-mono text-[13px] font-semibold tabular-nums text-muted-foreground">
-                        {formatBytes(pack.totalBytes)}
+                        {ready && !pack.installed ? '无需补充' : formatBytes(pack.totalBytes)}
                       </span>
                     </div>
                     <CardDescription className="text-[13px] leading-relaxed">
-                      {pack.subtitle}
+                      {ready && !pack.installed
+                        ? '已识别同用途模型。下方标注实际文件，如需指定版本可单独下载。'
+                        : pack.subtitle}
                     </CardDescription>
                   </CardHeader>
 
@@ -600,7 +640,7 @@ export const ModelCenterView: React.FC = () => {
                               <span
                                 className={cn(
                                   'size-2 shrink-0 rounded-full',
-                                  f.installed
+                                  !needsDownload(f)
                                     ? 'bg-emerald-500'
                                     : isThisFileDownloading
                                       ? 'bg-[var(--studio-accent)] animate-pulse'
@@ -609,12 +649,17 @@ export const ModelCenterView: React.FC = () => {
                               />
                               <span
                                 className={cn(
-                                  'truncate font-medium',
-                                  f.installed ? 'text-foreground' : 'text-muted-foreground'
+                                  'min-w-0 truncate font-medium',
+                                  !needsDownload(f) ? 'text-foreground' : 'text-muted-foreground'
                                 )}
-                                title={f.destRel}
+                                title={f.reusableName ? "当前使用 " + f.reusableName + " · 可选版本 " + f.destRel : f.destRel}
                               >
                                 {f.label}
+                                {f.reusableName && (
+                                  <span className="block truncate text-xs text-emerald-700 dark:text-emerald-400">
+                                    已复用 · {f.reusableName}
+                                  </span>
+                                )}
                               </span>
                               {f.installed && f.isExternal && (
                                 <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -625,15 +670,16 @@ export const ModelCenterView: React.FC = () => {
 
                             <div className="flex shrink-0 items-center gap-1.5">
                               <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                                {formatBytes(f.bytes)}
+                                {f.reusableName ? '可选版本' : formatBytes(f.bytes)}
                               </span>
                               {!f.installed && (
                                 <Tooltip>
                                   <TooltipTrigger asChild>
                                     <button
                                       type="button"
-                                      disabled={Boolean(isDownloading)}
-                                      onClick={() => void downloadPackFile(pack.id, f.id)}
+                                      disabled={checking || Boolean(isDownloading)}
+                                      aria-label={(f.reusableName ? '另选版本 ' : '选择下载源 ') + f.label}
+                                      onClick={() => void chooseSource(pack.id, f.id)}
                                       className={cn(
                                         'flex size-6.5 items-center justify-center rounded-md text-muted-foreground transition cursor-pointer',
                                         isDownloading
@@ -644,7 +690,7 @@ export const ModelCenterView: React.FC = () => {
                                       <IconDownload className="size-3.5" />
                                     </button>
                                   </TooltipTrigger>
-                                  <TooltipContent>单独下载此文件</TooltipContent>
+                                  <TooltipContent>{f.reusableName ? '单独获取此版本（可选）' : '选择下载源'}</TooltipContent>
                                 </Tooltip>
                               )}
                               {f.installed && f.installedLocation && (
@@ -727,17 +773,15 @@ export const ModelCenterView: React.FC = () => {
                             </>
                           )}
                         </div>
-                        {pack.installed ? (
+                        {ready ? (
                           <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-emerald-600 dark:text-emerald-400">
                             <IconCircleCheck className="size-4.5" />
-                            已全部就绪
+                            {pack.installed ? '已全部安装' : '已有模型可复用'}
                           </span>
                         ) : (
-                          <Button size="pill" onClick={() => void downloadPack(pack.id)}>
+                          <Button size="pill" disabled={checking} onClick={() => void chooseSource(pack.id)}>
                             <IconDownload data-icon="inline-start" />
-                            {pack.installedBytes > 0
-                              ? `补齐缺失 (${formatBytes(missingBytes)})`
-                              : '一键下载'}
+                            选择下载源 ({formatBytes(missingBytes)})
                           </Button>
                         )}
                       </div>
@@ -749,6 +793,49 @@ export const ModelCenterView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <Dialog open={Boolean(choice)} onOpenChange={v => !v && setChoice(null)}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>选择下载方式</DialogTitle>
+            <DialogDescription>
+              {choice?.file?.reusableName
+                ? '本机已有可用模型，只有指定这个版本时才需要下载。'
+                : '已跳过本机可用的文件。按下方路径放入模型目录，再点「刷新扫描」。'}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-44 overflow-y-auto rounded-xl bg-[var(--studio-surface-2)] px-3 py-2">
+            {requested.map(f => (
+              <div key={f.id} className="break-all py-1 font-mono text-xs">models/{f.destRel}</div>
+            ))}
+          </div>
+          <div className="rounded-xl border border-[var(--studio-accent)]/40 p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-semibold">夸克网盘 <Badge variant="accent">推荐</Badge></div>
+              <Button variant="accent" onClick={() => void telaApi.openExternalUrl(quarkUrl)}>
+                打开夸克网盘 <IconArrowUpRight className="size-4" />
+              </Button>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">在分享目录中查找所需模型。网盘没有对应版本时，可用下方原始下载源。</p>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <Select value={directSource} onValueChange={setDirectSource}>
+              <SelectTrigger aria-label="直连下载源" className="flex-1"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  <SelectItem value="modelscope">国内高速源 (ModelScope)</SelectItem>
+                  <SelectItem value="hf-mirror">HF 镜像站 (hf-mirror)</SelectItem>
+                  <SelectItem value="huggingface">官方源 (HuggingFace)</SelectItem>
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            <Button variant="secondary" disabled={checking} onClick={() => void startDirect()}>
+              直连下载 ({formatBytes(requested.reduce((sum, f) => sum + f.bytes, 0))})
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">直连保留断点续传和备用线路，下载到当前模型目录。</p>
+        </DialogContent>
+      </Dialog>
 
       {/* 云端服务器目录选择器 */}
       <ServerFolderDialog
