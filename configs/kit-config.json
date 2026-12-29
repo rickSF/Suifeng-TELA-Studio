@@ -1,0 +1,34 @@
+{
+  "quarkUrl": "https://pan.quark.cn/s/8d8d11832367",
+  "llamaServer": "tools/llama/llama-server.exe",
+  "tutorials": [
+    {
+      "id": "feishu",
+      "title": "Tela 整合包保姆级图文教程",
+      "desc": "建议收藏：安装、模型下载、快速创作、导演台、常见问题持续更新。",
+      "url": "https://ncn23j3mkzrg.feishu.cn/wiki/UUW8w5whgiMYSTkBz0DcVuQ2nZd",
+      "tag": "飞书文档"
+    },
+    {
+      "id": "bili-v8",
+      "title": "Tela V8 整合包保姆级教程",
+      "desc": "解压即用完整流程 + 详细教程文档配套讲解。",
+      "url": "https://www.bilibili.com/video/BV1D8SszhEyQ/",
+      "tag": "B 站视频"
+    },
+    {
+      "id": "bili-3g",
+      "title": "Tela 整合包（最低 3G 显卡可用 + Agent Skills）",
+      "desc": "低显存显卡上手路径，以及用 Agent 操作整合包的 Skills 用法。",
+      "url": "https://www.bilibili.com/video/BV1jNC1zUEbT/",
+      "tag": "B 站视频"
+    },
+    {
+      "id": "bili-v6",
+      "title": "Tela 整合包 V6 版本教程",
+      "desc": "二采放大、故事板、自动提示词优化 + 最低 3G 显卡可用。",
+      "url": "https://www.bilibili.com/video/BV1qtUpzAEwn/",
+      "tag": "B 站视频"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "bundleFormat": 2,
+  "bundleName": "随风TELA Studio整合包",
+  "releaseVersion": "V11",
+  "layout": "legacy-compatible",
+  "components": {
+    "telaEngine": {
+      "version": "0.6.1",
+      "upstream": "https://github.com/sfumato-ai/tela",
+      "artifact": "bin/tela-engine.exe",
+      "shim": "bin/tela.exe"
+    },
+    "telaStudio": {
+      "version": "0.1.0",
+      "commit": "1ff3ca1d05e35c46d31ba9c7b1433762dd31c406",
+      "upstream": "https://github.com/SmartRick/TelaStudio",
+      "artifact": "TelaStudio.exe",
+      "branch": "custom/studio-kit",
+      "upstreamCommit": "5411a5a61df8652351270b677cbe41c6c2a999e5"
+    },
+    "telaDesktop": {
+      "version": "0.20.0",
+      "upstream": "https://github.com/mailzwj/TelaDesktop",
+      "role": "reference-only"
+    }
+  },
+  "customLayer": {
+    "version": "1.2.0-dev",
+    "config": "kit-config.json",
+    "notes": "本机试用。配音与字幕、AI 导演 MV 分设两个导航入口。MV 使用导入的原声音轨、自动分镜和导演台逐镜生成。未打包。",
+    "audioRuntime": "tools/audio/0.9.9/audiocpp_cli.exe"
+  }
+}

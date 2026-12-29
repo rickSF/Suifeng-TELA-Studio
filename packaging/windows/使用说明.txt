@@ -1,0 +1,84 @@
+随风 TELA Studio V11  |  使用与迁移说明
+
+快速开始
+========
+1. 将整合包解压到固态硬盘，建议使用不含中文和空格的目录。不要直接在压缩包内运行。
+2. 双击「启动图形界面.bat」。已有模型可以直接复用。第一次使用可先启动，再按界面提示补齐需要的文件。
+3. 左侧「使用教程」提供飞书图文、3 个 B 站视频及夸克下载入口。
+   飞书  https://ncn23j3mkzrg.feishu.cn/wiki/UUW8w5whgiMYSTkBz0DcVuQ2nZd
+   夸克  https://pan.quark.cn/s/8d8d11832367
+
+从旧版迁移
+==========
+关闭程序后备份旧配置、作品和项目。建议解压到独立目录，复用原 models 目录或在 Studio 设置里添加已有模型库。
+如需合并升级，保留原 data\config.json 和用户文件，确认 TelaStudio.exe 与 models 同级。不要嵌套为 models\models。
+旧客户端的数据留在原处，Studio 不会自动导入旧草稿。配音模型请按下方结构放在当前包的 models 中。
+新包只带预览解码器 models\vae_approx\taeh3_decoder_int8.safetensors。其他模型均可从原模型目录继续使用。
+
+按用途补模型
+============
+启动后如有缺项，点横幅里的用途查看对应文件。按给出的路径放置后，点「刷新模型」。
+模型中心会先扫描已有文件。看到「本机可用」和「已复用」时，该用途已有可用的模型。
+同一功能的 INT4、INT8 等是可选版本，无需全部安装。想指定版本可点击该行右侧的下载图标。
+点击「选择下载源」，可优先从夸克网盘获取模型，也可使用 ModelScope、HF 镜像或 Hugging Face 直连。
+整组直连会自动跳过可复用的权重。夸克手动下载后，请按所选模型的目录放好文件并点击「刷新扫描」。
+只需要某一种功能时，其他用途可以暂不下载。下列路径均相对于包根的 models 目录。
+
+H3 视频
+  diffusion_models\minimax_h3_hybrid_fl2va_ref2va_b25-49.safetensors
+  text_encoders\qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+  vae\minimax_h3_video_vae_int8_convrot.safetensors
+  vae\minimax_h3_audio_vae_fp32.safetensors
+  加速用的 Pika 权重放在 loras。使用相应预设时再补齐。
+
+H3 图片
+  diffusion_models\minimax_h3_image_pruned_bf16.safetensors
+  与 H3 视频共用 32B 文本编码器
+  vae\minimax_h3_image_vae_fp16.safetensors
+
+Ideogram 4.6
+  diffusion_models\ideogram_4.6_int8_convrot.safetensors
+  text_encoders\qwen3vl_8b_int8_convrot.safetensors
+  vae\flux2-vae.safetensors
+
+提示词与配音
+  llm\                   本地提示词优化使用的 GGUF 主模型，纯文本无需视觉投影文件
+  audio_models\tts\IndexTTS2.5-GGUF\        音色克隆
+  audio_models\Qwen3-ASR-1.7B-GGUF\          语音识别
+  audio_models\Qwen3-ForcedAligner-0.6B-GGUF\  字幕对齐
+
+日常使用
+========
+「快速创作」支持视频、图片和超清。图片可自动推荐，也可选择 H3 或 Ideogram 4.6。
+H3 默认使用 w4a8。切换到 Ideogram 时自动使用适配该模型的量化设置，切回 H3 后保留原设置。
+「AI 优化」支持扩写、润色和中译英。首次加载需要等待，结果可编辑、追加或替换。
+渲染前会释放 Studio 加载的提示词模型，再次优化时重新加载。同一时间建议只运行一个 GPU 任务。
+Studio 项目在 projects，生成结果在 outputs。
+
+配音与字幕
+==========
+在 Studio 左侧打开「配音与字幕」。音频引擎和 FFmpeg 已随包提供。
+音色配音　导入本人或有授权的清晰录音，也可从视频取音。参考取前 30 秒，输入最多 1000 字，生成 WAV。
+语音转字幕　导入声音或视频。识别模型可输出 TXT，另装对齐模型可生成 SRT。使用前请校对识别结果。
+配音结果可直接「转字幕」。配音和字幕保存在 outputs\studio 目录。
+如需补充音频模型，从夸克获取后保留上面的目录结构，点击「重新检测」。
+
+AI 导演 MV（本机试用）
+======================
+  制作歌曲 MV 时，直接打开左侧「AI 导演 MV」，点「选择音频」导入 1 秒至 10 分钟的歌曲。
+  歌曲原声会单独保留，生成镜头默认静音。无需先配音。
+  如需给朗诵或旁白配画面，可以改用「从配音结果选择音轨」，或在配音页点「用作 MV 音轨」。
+  这会把所选配音设为当前音轨，不会将配音叠加到歌曲上。
+  填入画面构想，选择画幅和剪辑节奏。可选一张主体参考图供各镜生成时使用。
+  本地提示词模型（models\llm）按音轨起伏和创意写分镜。画面使用 H3 视频模型，最多 120 镜。
+  默认先审分镜。勾选「分镜完成后立即逐镜生成」会自动启动导演台渲染，长音轨建议先试拍一个镜头。
+  在「全部项目」重开工程，可修改提示词、重做单镜，或从逐镜生成菜单选择「仅生成未出片」。
+  单镜自动去掉多余尾帧。建议出齐所有镜头再合并导出 MP4，导出时不要选择全局静音。
+  镜头切点依据音量变化，不保证精确卡拍。涉及歌词内容时可在画面构想里写明关键情节。
+  MV 工程保存在 projects 目录。
+
+排障与升级
+==========
+双击 doctor.bat 或运行 tela.cmd doctor 检查引擎、显卡与模型。修复脚本仅在相应依赖异常时使用。
+请保留 bin\tela.exe 转发壳和 bin\tela-engine.exe 真引擎，勿用旧客户端的一键更新覆盖便携版。
+需要使用 Agent 时，可安装 skills\tela-manju-bundle.zip，并告知整合包所在目录。

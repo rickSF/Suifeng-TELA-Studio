@@ -19,3 +19,33 @@ Thumbs.db
 /portable.flag
 
 
+
+# Suifeng development host and generated assets
+/TelaStudio.exe
+/启动TelaStudio.bat
+/本机部署与项目对比.md
+/重新编译.bat
+/.env.*
+!/.env.example
+/cache/
+/output/
+/reports/
+/releases/
+/bin/
+/tools/
+/ffmpeg/
+*.safetensors
+*.gguf
+*.ckpt
+*.onnx
+*.pth
+*.pt
+*.zip
+*.7z
+*.exe
+*.dll
+*.pfx
+*.pem
+*.key
+*.sqlite*
+__pycache__/

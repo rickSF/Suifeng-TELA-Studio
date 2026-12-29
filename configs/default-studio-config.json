@@ -1,0 +1,18 @@
+{
+  "idleUnloadSeconds": 300,
+  "mcp": {
+    "token": "",
+    "enabled": false,
+    "port": 39528,
+    "accessMode": "full"
+  },
+  "quantProfile": "w4a8",
+  "comfyuiModelsDir": null,
+  "downloadMirror": "modelscope",
+  "vramBudget": "auto",
+  "onboardingCompleted": true,
+  "customTelaBin": null,
+  "platoKey": null,
+  "ramBudget": "auto",
+  "videoVaePrecision": "auto"
+}
