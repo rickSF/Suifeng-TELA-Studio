@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useMemo, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Download, Film, FolderOpen, Loader2, Play, Sparkles } from 'lucide-react'
 import { openMediaLightbox } from '@pixlab-studio/studio'

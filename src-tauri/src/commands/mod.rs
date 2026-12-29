@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 平台无关核心命令层（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一套业务入口）
 
 mod kit;

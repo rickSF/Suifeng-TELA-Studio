@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! `tela render` CLI 渲染桥接、显存自适应降档与通用错误翻译
 //!
 //! 当遇到仅 CLI 支持的参数（如 `dwd-adapter=`、`latent-upscaler=`）或 `tela serve` 触发

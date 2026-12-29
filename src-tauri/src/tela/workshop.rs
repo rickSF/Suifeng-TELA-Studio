@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 导演台项目工作坊图像生成、参考编辑与二次采样细化（复用 	ela::image_exec 统一引擎）
 
 use std::time::Instant;

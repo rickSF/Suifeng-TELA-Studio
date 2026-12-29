@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 系统引导、环境体检、配置管理、MCP 开关、引擎控制、存储诊断与目录浏览命令
 
 use std::path::PathBuf;

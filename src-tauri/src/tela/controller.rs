@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! GPU 推理并发控制器与统一进度推送器
 //!
 //! - `RenderController` / `RenderRunGuard`：串行独占 GPU，防止桌面端、WebUI 与 MCP 并发冲突

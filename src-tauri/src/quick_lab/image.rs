@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 快速创作图像生成、参考编辑与二次采样细化（复用 `tela::image_exec` 统一执行引擎）
 
 use std::fs;

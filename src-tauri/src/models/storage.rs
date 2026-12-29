@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 本地及 ComfyUI 共享模型查找、安全删除与磁盘占用统计
 
 use std::path::{Path, PathBuf};

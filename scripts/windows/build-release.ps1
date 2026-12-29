@@ -23,7 +23,7 @@ if ((Get-Item -LiteralPath "$Root\models").LinkType){throw '请先移走本机 m
 if ((Get-ChildItem -LiteralPath "$Root\models" -Force -Recurse -Attributes ReparsePoint) -or @(Get-ChildItem -LiteralPath "$Root\models" -Force -Recurse).Count -ne 2) {throw '模型目录未隔离。'}
 if ((Get-FileHash -LiteralPath "$Root\$preview").Hash -ne '47D3537C5185220F9B47F779AB83EF0B5AC38AB0E65AA782AAF83BB46BB826AB'){throw '预览解码器校验不符'}
 $dirs=@('assets','bin','ffmpeg','include','lib','presets','skills','tools\audio','tools\llama')
-$files=@('启动图形界面.bat','使用说明.txt','修复引擎.bat','doctor.bat','kit-config.json','LICENSE','LICENSE.LGPL-2.1','portable.flag','serve.bat','tela.cmd','TelaStudio.exe','THIRD_PARTY_NOTICES.txt','versions.json','tools\fix-engine.ps1',$preview)
+$files=@('启动图形界面.bat','使用说明.txt','修复引擎.bat','doctor.bat','kit-config.json','LICENSE','LICENSE.Studio.txt','NOTICE.Studio.txt','LICENSE.LGPL-2.1','portable.flag','serve.bat','tela.cmd','TelaStudio.exe','THIRD_PARTY_NOTICES.txt','versions.json','tools\fix-engine.ps1',$preview)
 function Assert-NoLink([string]$Rel) {
  $path=$Root
  foreach($part in $Rel.Split('\')){

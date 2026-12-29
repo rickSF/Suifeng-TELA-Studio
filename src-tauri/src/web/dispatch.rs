@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! `/api/invoke/{cmd}` 同步/异步命令执行器与宏化参数分发（消除 500+ 行重复 Deserialize 结构体样板）
 
 use std::sync::Arc;

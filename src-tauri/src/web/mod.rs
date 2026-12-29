@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! TELA Studio 无头 WebUI HTTP 服务模块（面向 Linux / 仙宫云 / Docker 容器部署）
 //!
 //! 职责拆分：

@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import { Loader2, Lock } from 'lucide-react'
 import { TooltipProvider } from '@/components/ui/popover'

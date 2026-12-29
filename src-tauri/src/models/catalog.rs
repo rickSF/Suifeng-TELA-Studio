@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! TELA Studio 声明式模型套餐目录定义与安装态扫描
 
 use serde::{Deserialize, Serialize};

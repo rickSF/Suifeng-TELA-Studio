@@ -1,0 +1,21 @@
+Suifeng TELA Studio
+Modification and attribution notice
+
+This is an independent modification by rickSF of SmartRick/TelaStudio.
+Upstream: https://github.com/SmartRick/TelaStudio
+Upstream revision: 5411a5a61df8652351270b677cbe41c6c2a999e5
+Project: https://github.com/rickSF/Suifeng-TELA-Studio
+The original Apache License, Version 2.0 is retained in LICENSE.
+Changes include model discovery, portable layout compatibility, tutorial
+links, prompt tools, voice and subtitle workflows, director MV projects,
+generation history and navigation. See CHANGELOG.md and the Git history.
+
+Acknowledgements
+SmartRick and the TelaStudio contributors — desktop and Web workbench
+sfumato-ai/tela — separate inference engine, https://github.com/sfumato-ai/tela
+mailzwj/TelaDesktop — workflow reference, https://github.com/mailzwj/TelaDesktop
+TelaDesktop attribution: Copyright 2026 Tela Desktop Project
+
+No affiliation with or endorsement by the upstream projects is implied.
+The separate engine, pretrained weights and binary runtimes are not included
+in this source release. Their own terms apply. See THIRD_PARTY.md.

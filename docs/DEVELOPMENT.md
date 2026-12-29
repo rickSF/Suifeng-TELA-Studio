@@ -34,7 +34,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default
 
 `packaging/windows` 保存启动器、使用说明、用户技能文本与转发壳 C# 源码。用户技能属于最终用户，维护者运维技能另行管理。`configs` 包含无个人信息的模板。`scripts/windows` 中的检查与打包工具以已经组装好的隔离候选目录为输入，不会从本仓库下载模型或补齐运行时。老版上游打包脚本只供对照。
 
-- 转发壳需用 .NET Framework C# 编译器并引用 System.Web.Extensions，真实推理引擎放在 `bin/tela-engine.exe`。引擎、预览解码器、FFmpeg、音频与文本运行时、授权声明按对应版本另备。切勿将 src、个人配置或用户模型直接复制到分发包。
+- 转发壳需用 .NET Framework C# 编译器并引用 System.Web.Extensions，真实推理引擎放在 `bin/tela-engine.exe`。引擎、预览解码器、FFmpeg、音频与文本运行时、授权声明按对应版本另备。从仓库根复制 LICENSE、NOTICE 到候选目录，分别命名为 `LICENSE.Studio.txt`、`NOTICE.Studio.txt`。根目录 `LICENSE` 保留引擎原许可。切勿将 src、个人配置或用户模型直接复制到分发包。
 - 先在隔离副本验收，再按用户确认的范围组装。技能源与随包嵌套归档须逐文件一致。`models` 是真实目录，只带预览解码器。候选与输出应互相独立，已有文件不覆盖。当前 V11 暂停打包。
 - `tests/windows` 的实际生成测试只用于独立副本。音频与 MV 测试先在副本根创建空标记文件 `.studio-test-root`，准备许可范围内的测试人声、正确的测试端口和模型。禁止指向日常使用目录或未获授权的云端资源。
 - 检查音频与字幕、MV 原声、逐镜生成、模型发现、历史去重、文件定位及旧工程。拟上线云端前补充跨实例隔离、网络中断与回传测试。付费测试先确认预算和停止条件。

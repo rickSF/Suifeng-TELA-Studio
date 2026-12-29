@@ -1,3 +1,5 @@
+> 以下保留 SmartRick/TelaStudio 原始文档，已调整相对链接。随风版状态与使用方式见 [项目首页](../README.md)。
+
 <div align="center">
   <img src="../src-tauri/icons/icon.png" alt="TELA Studio" width="76" height="76" />
   <h1>TELA Studio</h1>

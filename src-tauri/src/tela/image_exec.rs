@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 统一图像生成与二次采样执行引擎（快捷创作生图/精修与导演台工作坊共用）
 //!
 //! 封装：

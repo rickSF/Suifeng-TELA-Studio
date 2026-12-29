@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! TELA Serve 长驻进程管理器：
 //! - 动态选择 loopback 空闲端口与随机 Bearer Token
 //! - 通过 Win32 Job Object 绑定子进程，防止强杀/崩溃残留显存

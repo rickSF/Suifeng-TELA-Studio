@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 export type DirectorShotMode = 't2v' | 'i2v' | 'fl2v' | 'r2v' | 'v2v' | 'rv2v'
 export type DirectorAssetKind = 'image' | 'video' | 'audio'
 export type DirectorAudioMode = 'generate' | 'source' | 'mute'

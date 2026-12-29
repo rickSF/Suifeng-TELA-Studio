@@ -1,19 +1,36 @@
-/**
- * 品牌、开源仓库与生态产品统一配置
- * 发布开源前只需在此文件替换 `TELA_STUDIO_GITHUB_URL` 即可全局生效。
- */
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+/** 随风项目与上游归属统一由此处维护。 */
+export const PROJECT_REPOSITORIES = [
+  {
+    name: '随风 TELA Studio',
+    role: '本项目',
+    url: 'https://github.com/rickSF/Suifeng-TELA-Studio',
+    description: '维护随风版工作台、模型兼容、配音与字幕和 AI 导演 MV。'
+  },
+  {
+    name: 'SmartRick / TelaStudio',
+    role: '工作台基础',
+    url: 'https://github.com/SmartRick/TelaStudio',
+    description: '提供桌面与 Web 工作台、导演台、时间线和工程管理。'
+  },
+  {
+    name: 'sfumato-ai / tela',
+    role: '推理引擎',
+    url: 'https://github.com/sfumato-ai/tela',
+    description: '提供图像与视频生成、画质增强所需的底层推理能力。'
+  },
+  {
+    name: 'mailzwj / TelaDesktop',
+    role: '功能参考',
+    url: 'https://github.com/mailzwj/TelaDesktop',
+    description: '为音频工具、素材管理和模型目录兼容提供设计参考。'
+  }
+] as const
+
 export const BRAND_CONFIG = {
-  appName: 'TELA Studio',
+  appName: '随风 TELA Studio',
   appVersion: '0.1.0',
-  appTagline: '零命令行、零 Python 依赖的本地 AI 视频导演工作台',
-
-  // 开源仓库地址
-  githubUrl: 'https://github.com/SmartRick/TelaStudio',
-  githubDisplayText: 'github.com/SmartRick/TelaStudio',
-  githubOpenSoon: false,
-
-  // 上游裸金属推理引擎
-  upstreamTelaUrl: 'https://github.com/sfumato-ai/tela',
+  appTagline: 'AI 影视创作工作台 · 从画面构想到逐镜成片',
 
   // 同系列生态旗舰产品：像素图图（PixLab）
   pixlab: {

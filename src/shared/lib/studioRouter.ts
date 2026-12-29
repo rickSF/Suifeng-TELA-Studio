@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 /**
  * TELA Studio 双向 URL 路由同步器：
  * - WebUI（HTTP/HTTPS）：使用 History API 语义路径（/projects、/quick?tab=upscale&mode=image、/audio、/mv、/history、/models、/settings、/about、/projects/<id>?shot=<shotId>）

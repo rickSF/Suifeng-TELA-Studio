@@ -2,7 +2,7 @@
 
 从一段创意、一首歌或一张主体图开始，在导演台里编排分镜、逐镜生成和导出成片。
 
-**当前状态**　私有开发仓库。Windows V11 正在本机验收，双端联合发布尚未进行。旧试制包不代表当前代码。Linux Web 构建入口已保留，仙宫云自动连接与实例管理仍在规划中。
+**当前状态**　随风二次开发版（修改说明见 [NOTICE](NOTICE)）。Windows V11 正在本机验收，双端联合发布尚未进行。旧试制包不代表当前代码。Linux Web 构建入口已保留，仙宫云自动连接与实例管理仍在规划中。
 
 [开发指南](docs/DEVELOPMENT.md) · [更新记录](CHANGELOG.md) · [来源与授权](THIRD_PARTY.md) · [上游原始说明](docs/UPSTREAM.md)
 
@@ -35,3 +35,8 @@ MV 切镜目前参考音量起伏和停顿，未实现自动识别歌词语义�
 | [SmartRick/TelaStudio](https://github.com/SmartRick/TelaStudio) | 提供桌面与 Web 工作台源码、导演台、时间线和工程体系，是二次开发的基础。 |
 | [sfumato-ai/tela](https://github.com/sfumato-ai/tela) | 提供底层推理引擎，驱动图像、视频生成和画质增强。 |
 | [mailzwj/TelaDesktop](https://github.com/mailzwj/TelaDesktop) | 为音频工具、素材管理和模型兼容设计提供参考。 |
+
+
+## 许可证范围
+
+随风工作台源码按 [Apache-2.0](LICENSE) 提供。外部 [tela 引擎 v0.6.1](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 使用 Business Source License 1.1，生产使用和部分托管场景有额外条件。模型和外部运行时分别适用其自身的许可。详见 [来源与授权](THIRD_PARTY.md)。

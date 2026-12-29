@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useMemo, useState } from 'react'
 import {
   IconAdjustmentsHorizontal,

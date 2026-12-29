@@ -52,6 +52,14 @@ def check(root, verify_history):
         doc = read("packaging/windows/" + path)
         require(all(s in doc for s in required), path)
         require(manifest["releaseVersion"] in doc, "version in " + path)
+    # Repository credits and runtime terms must stay discoverable after upstream merges.
+    repos = [c["upstream"] for c in components.values()] + ["https://github.com/rickSF/Suifeng-TELA-Studio"]
+    for name in ["README.md", "src/shared/constants/brand.ts", "NOTICE"]:
+        text = read(name)
+        for url in repos:
+            require(url in text, "missing project link in " + name + " for " + url)
+    require("Apache License" in read("LICENSE"), "Studio license")
+    require("Business Source License" in read("THIRD_PARTY.md"), "engine license")
     tracked = git("ls-files", "-z").split("\0")
     for name in filter(None, tracked):
         require(name.split("/")[0].lower() not in {

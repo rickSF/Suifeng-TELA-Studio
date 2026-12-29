@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import {
   IconBolt,
@@ -323,7 +324,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
           {homeSection === 'history' && <GenerationHistoryView />}
           {homeSection === 'models' && <ModelCenterView />}
           {homeSection === 'settings' && <SettingsView theme={theme} onSetTheme={onSetTheme} />}
-          {homeSection === 'about' && <AboutView />}
+          {homeSection === 'about' && <AboutView onOpenTutorials={() => setTutorialsOpen(true)} />}
         </main>
       </div>
 

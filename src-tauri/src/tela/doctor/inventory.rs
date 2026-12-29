@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 本地及 ComfyUI 共享模型资产清单扫描、超分器就绪校验与图像模型自动选路
 
 use std::collections::HashSet;

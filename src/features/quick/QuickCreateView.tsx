@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconArrowUpRight,

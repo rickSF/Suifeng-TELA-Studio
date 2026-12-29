@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 全客户端统一生成历史账本（Generation History Ledger）
 //!
 //! 统一记录所有来源的图片与视频生成记录：

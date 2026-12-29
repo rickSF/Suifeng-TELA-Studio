@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useState } from 'react'
 import {
   IconArrowUpRight,
@@ -8,11 +9,9 @@ import {
   IconBrandTiktok,
   IconCheck,
   IconCopy,
-  IconCpu,
   IconExternalLink,
   IconFolderSymlink,
   IconKeyboard,
-  IconLayersSubtract,
   IconMovie,
   IconPhoto,
   IconPlugConnected,
@@ -25,7 +24,7 @@ import {
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { BRAND_CONFIG } from '@/shared/constants/brand'
+import { BRAND_CONFIG, PROJECT_REPOSITORIES } from '@/shared/constants/brand'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
 import { cn } from '@/lib/utils'
@@ -39,7 +38,7 @@ const GUIDE_TABS: Array<{ key: GuideTab; label: string; icon: React.ReactNode }>
   { key: 'tips', label: '效率与快捷键', icon: <IconKeyboard className="size-4" /> }
 ]
 
-export const AboutView: React.FC = () => {
+export const AboutView: React.FC<{ onOpenTutorials: () => void }> = ({ onOpenTutorials }) => {
   const doctor = useStudioStore((s) => s.doctor)
   const paths = useStudioStore((s) => s.paths)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
@@ -86,7 +85,7 @@ export const AboutView: React.FC = () => {
                       {BRAND_CONFIG.appName}
                     </h1>
                     <Badge variant="secondary" className="font-mono">
-                      v{BRAND_CONFIG.appVersion}
+                      Studio v{BRAND_CONFIG.appVersion}
                     </Badge>
                     <Badge variant="success">
                       {!isDesktop ? '云端 WebUI 版' : paths?.portable ? '绿色便携版' : '桌面开发版'}
@@ -96,55 +95,81 @@ export const AboutView: React.FC = () => {
                 </div>
               </div>
 
-              {doctor?.telaVersion && (
-                <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/65 px-3.5 py-2 text-right">
-                  <div className="text-[11px] text-muted-foreground">内置推理引擎</div>
-                  <div className="font-mono text-xs font-semibold text-foreground">
-                    TELA v{doctor.telaVersion}
-                  </div>
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-4">
+                {doctor?.telaVersion && (
+                  <span className="font-mono text-xs text-muted-foreground">
+                    引擎 · TELA v{doctor.telaVersion}
+                  </span>
+                )}
+                <Button variant="secondary" size="sm" onClick={onOpenTutorials}>
+                  <IconBook className="size-4" />
+                  使用教程 · 飞书与 B 站
+                </Button>
+              </div>
             </div>
 
-            <p className="text-[14.5px] leading-relaxed text-foreground/90">
-              <strong>TELA Studio</strong> 是面向视频与影像创作者打造的 AI 导演工作台，直接驱动{' '}
-              <span className="font-mono text-[13.5px]">sfumato-ai/tela</span> 原生 CUDA 推理引擎，无需配置
-              Python 或命令行即可开箱创作。完整覆盖快捷生图/生视频、图片与视频超清放大、多镜头时间线编排、原生音画同步、全能主体参考、角色固定卡、工程包迁移与外部 AI 助手联动（MCP）。
-            </p>
-
-            {/* 核心特性卡片 */}
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              {[
-                {
-                  icon: <IconMovie className="size-4.5 text-[var(--studio-accent)]" />,
-                  title: '导演级多镜创作',
-                  desc: '分镜时间线、首尾帧接力、多版本 Take 审片与一键多轨混音合片导出'
-                },
-                {
-                  icon: <IconCpu className="size-4.5 text-emerald-500" />,
-                  title: '高性能 CUDA 推理',
-                  desc: '原生 GPU 加速，支持多种量化档位，兼顾低显存兼容与高画质直出'
-                },
-                {
-                  icon: <IconLayersSubtract className="size-4.5 text-amber-500" />,
-                  title: isDesktop ? '开箱绿色便携' : '零依赖云端即用',
-                  desc: isDesktop
-                    ? '零 Python 依赖、支持 ComfyUI 模型目录零复制共用与整包工程迁移'
-                    : '浏览器直连创作，支持 ComfyUI 模型目录零复制共用与整包工程迁移'
-                }
-              ].map((feat) => (
+            <div className="border-t border-[var(--studio-border)] pt-5">
+              <div className="flex items-center gap-2">
+                <IconBrandGithub className="size-5" />
+                <h2 className="text-lg font-semibold">项目源码与致谢</h2>
+              </div>
+              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                感谢 TelaStudio、tela 和 TelaDesktop 的作者、维护者和所有贡献者。
+              </p>
+            </div>
+            <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-2">
+              {PROJECT_REPOSITORIES.map(({ name, role, url, description }, index) => (
                 <div
-                  key={feat.title}
-                  className="flex flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/45 p-4"
+                  key={url}
+                  className={cn(
+                    'min-w-0 rounded-xl border px-4 py-3.5',
+                    index === 0
+                      ? 'border-blue-500/30 bg-blue-500/[0.04]'
+                      : 'border-[var(--studio-border)]'
+                  )}
                 >
-                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                    {feat.icon}
-                    <span>{feat.title}</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold">{name}</h3>
+                    <Badge variant={index === 0 ? 'accent' : 'secondary'}>{role}</Badge>
                   </div>
-                  <p className="text-xs leading-relaxed text-muted-foreground">{feat.desc}</p>
+                  <p className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
+                    {description}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <a
+                      className="allow-select min-w-0 break-all text-xs font-medium text-[var(--studio-accent)] hover:underline"
+                      href={url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(event) => {
+                        if (!isDesktop) return
+                        event.preventDefault()
+                        void telaApi.openExternalUrl(url).catch(() =>
+                          pushToast('error', '无法打开仓库，请复制地址后访问')
+                        )
+                      }}
+                    >
+                      {url.replace('https://', '')}
+                      <IconExternalLink className="ml-1 inline size-3.5" aria-hidden />
+                    </a>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="size-7 shrink-0 p-0"
+                      aria-label={'复制 ' + name + ' 仓库地址'}
+                      title="复制仓库地址"
+                      onClick={() => handleCopy(url, url, '仓库地址')}
+                    >
+                      {copiedId === url ? <IconCheck className="text-emerald-500" /> : <IconCopy />}
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              工作台源码沿用 Apache-2.0。tela 引擎采用 BSL 1.1，模型按各自许可使用。
+              可在「系统设置 → 开源许可」查看引擎及第三方声明。
+            </p>
           </CardContent>
         </Card>
 
@@ -155,7 +180,7 @@ export const AboutView: React.FC = () => {
               <div>
                 <div className="flex items-center gap-2">
                   <IconBook className="size-5 text-[var(--studio-accent)]" />
-                  <CardTitle className="text-lg">基础使用教程</CardTitle>
+                  <CardTitle className="text-lg">内置操作指南</CardTitle>
                 </div>
                 <CardDescription className="mt-1">
                   按创作流程梳理核心玩法，帮助快速完成从首张试片到多镜成片导出
@@ -381,86 +406,9 @@ export const AboutView: React.FC = () => {
           </CardContent>
         </Card>
 
-        {/* 开源仓库与生态推荐双栏并排（充分利用 1440px 统一宽幅） */}
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-          {/* 开源地址与项目仓库 */}
-          <Card className="xl:col-span-5 flex flex-col">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <IconBrandGithub className="size-5 text-foreground" />
-                  <CardTitle className="text-base">开源仓库与社区</CardTitle>
-                </div>
-                {BRAND_CONFIG.githubOpenSoon && <Badge variant="accent">开源地址预留</Badge>}
-              </div>
-              <CardDescription>
-                欢迎关注项目开源进展、提交功能建议或参与代码共建
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-1 flex-col justify-between gap-3">
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/50 px-4 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                      <span>TELA Studio 开源仓库（GitHub）</span>
-                      {BRAND_CONFIG.githubOpenSoon && (
-                        <span className="rounded bg-blue-500/12 px-1.5 py-0.5 text-[11px] font-medium text-[var(--studio-accent)]">
-                          即将公开
-                        </span>
-                      )}
-                    </div>
-                    <div className="allow-select mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                      {BRAND_CONFIG.githubUrl}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleCopy('gh', BRAND_CONFIG.githubUrl, '仓库地址')}
-                    >
-                      {copiedId === 'gh' ? <IconCheck className="text-emerald-500" /> : <IconCopy />}
-                      复制
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => void telaApi.openExternalUrl(BRAND_CONFIG.githubUrl)}
-                    >
-                      <IconExternalLink />
-                      打开
-                    </Button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-4 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-foreground">
-                      上游核心推理引擎 · sfumato-ai / tela
-                    </div>
-                    <div className="allow-select mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                      {BRAND_CONFIG.upstreamTelaUrl}
-                    </div>
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void telaApi.openExternalUrl(BRAND_CONFIG.upstreamTelaUrl)}
-                  >
-                    <IconArrowUpRight />
-                    访问上游
-                  </Button>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/25 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-                遵循 Apache-2.0 开源协议，底层推理引擎及第三方组件许可声明可在「系统设置 → 开源许可」中随时查阅。
-              </div>
-            </CardContent>
-          </Card>
-
-          {/* 旗舰生态推荐：像素图图（PixLab）官网 */}
-          <Card className="xl:col-span-7 overflow-hidden border-[var(--studio-accent)]/45 bg-gradient-to-br from-blue-500/[0.06] via-[var(--studio-surface)] to-indigo-500/[0.05]">
+        {/* 保留上游生态项目入口 */}
+        <div>
+          <Card className="overflow-hidden border-[var(--studio-accent)]/45 bg-gradient-to-br from-blue-500/[0.06] via-[var(--studio-surface)] to-indigo-500/[0.05]">
             <CardContent className="p-6 flex flex-col gap-5">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="flex items-start gap-3.5">
@@ -472,7 +420,7 @@ export const AboutView: React.FC = () => {
                       <h2 className="text-lg font-bold tracking-tight text-foreground">
                         {BRAND_CONFIG.pixlab.name}
                       </h2>
-                      <Badge variant="accent">同系列生态推荐</Badge>
+                      <Badge variant="accent">上游生态推荐</Badge>
                       <Badge variant="success">Windows & macOS 免费</Badge>
                     </div>
                     <p className="mt-1 text-sm font-medium text-foreground/85">
@@ -560,7 +508,7 @@ export const AboutView: React.FC = () => {
         {/* 底部技术栈致谢 */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
           <span>技术架构：Tauri 2 · Rust · React 19 · TailwindCSS · shadcn/ui · TELA CUDA · FFmpeg</span>
-          <span>像素图图生态出品</span>
+          <span>随风版 · 基于 SmartRick / TelaStudio 二次开发</span>
         </div>
       </div>
     </div>

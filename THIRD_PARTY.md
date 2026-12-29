@@ -7,3 +7,11 @@
 | [mailzwj/TelaDesktop](https://github.com/mailzwj/TelaDesktop) | 跟进音频工具、模型布局、素材管理和交互。评审版本不等于随包安装。 | [v0.20.0](https://github.com/mailzwj/TelaDesktop/releases/tag/v0.20.0) |
 
 依赖锁定见 [pnpm-lock.yaml](pnpm-lock.yaml) 和 [Cargo.lock](src-tauri/Cargo.lock)。许可证和来源说明随源码保留。本仓库不分发模型、预编译运行时、个人项目或云镜像。对外发布前按实际依赖逐项核对许可、归属、修改说明、授权文件和再分发条件，尤其是引擎、FFmpeg、音频工具及各模型。
+
+
+## 许可范围和发布检查
+
+- [TelaStudio 原始 Apache-2.0 许可](https://github.com/SmartRick/TelaStudio/blob/5411a5a61df8652351270b677cbe41c6c2a999e5/LICENSE) 保存在根目录 [LICENSE](LICENSE)。保留上游历史及归属，修改文件标明随风版变更，另见 [NOTICE](NOTICE)。
+- [TelaDesktop v0.20.0 许可](https://github.com/mailzwj/TelaDesktop/blob/v0.20.0/LICENSE) 为 Apache-2.0。保留原作者致谢。此处作为功能参考，未把该客户端作为随风版运行入口。
+- [tela v0.6.1 许可](https://github.com/sfumato-ai/tela/blob/v0.6.1/LICENSE) 为 Business Source License 1.1。允许复制、修改、再分发和非生产使用，原件及其衍生物仍受其许可约束。生产用途须逐项核对 Additional Use Grant 的主体、关联方财务口径和托管服务排除项。未满足条件时须取得相应商业授权或停止该用途。每份引擎副本应显著展示引擎的许可，不能用本仓库的 Apache 许可替代。
+- 本仓库采用工作台通过外部程序调用引擎的方案。公开源码不代表整合包、镜像、模型或托管业务已获授权。Windows 分发和 Linux 镜像均应分别保留工作台 LICENSE、NOTICE、引擎原始许可、第三方声明与适用的模型许可。上游项目名称用于说明来源。

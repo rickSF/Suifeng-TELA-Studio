@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import { create } from 'zustand'
 import { toast } from 'sonner'
 import { configureMediaServer, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'

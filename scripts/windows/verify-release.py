@@ -70,6 +70,11 @@ kit=load('kit-config.json')
 require(kit['quarkUrl']=='https://pan.quark.cn/s/8d8d11832367' and len(kit['tutorials'])==4,'resource links')
 require('legacyDesktop' not in kit and kit['llamaServer']=='tools/llama/llama-server.exe','Studio tool paths')
 require(ver['components']['telaDesktop']['role']=='reference-only' and 'artifact' not in ver['components']['telaDesktop'],'Desktop only tracked as reference')
+require(b'Business Source License' in read('LICENSE'), 'engine license missing or changed')
+require(b'Apache License' in read('LICENSE.Studio.txt'), 'Studio license')
+require(b'rickSF/Suifeng-TELA-Studio' in read('NOTICE.Studio.txt'), 'Studio attribution')
+
+
 def check_studio_instructions(text):
     require('配音与字幕' in text and 'AI 导演 MV' in text and '逐镜' in text, 'Studio navigation and director instructions')
     require('最多 32 个画面' not in text, 'obsolete MV instructions')

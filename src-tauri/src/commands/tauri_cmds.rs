@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! Tauri 2 桌面端 IPC 命令薄封装（全部透传至 commands::ops）
 
 use tauri::State;

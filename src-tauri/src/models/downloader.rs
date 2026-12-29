@@ -1,3 +1,4 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 模型多线程/断点续传下载器（优先 ModelScope 国内高速直链，支持 HF 镜像回退与 SHA256 校验）
 
 use std::collections::HashMap;
