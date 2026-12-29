@@ -8,7 +8,7 @@ import {
   IconX
 } from '@tabler/icons-react'
 import { Button } from '@/components/ui/button'
-import { useStudioStore } from '@/stores/useStudioStore'
+import { useStudioStore, type HomeSection } from '@/stores/useStudioStore'
 import {
   buildMediaUrl,
   isTauriRuntime,
@@ -21,6 +21,7 @@ import type { GenerationRecord } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 type Action = StudioMediaResult['action']
+const audioModes = ['clone', 'asr'] as const
 type Asset = { path: string; label: string }
 const modes = {
   clone: { title: '音色配音', icon: IconMicrophone, submit: '生成配音', format: 'WAV' },
@@ -94,9 +95,12 @@ function ResultPreview({
   )
 }
 
-export function StudioMediaView({ active }: { active: boolean }) {
+export function StudioMediaView({ section }: { section: HomeSection }) {
   const pushToast = useStudioStore((s) => s.pushToast)
-  const [mode, setMode] = useState<Action>('clone')
+  const setHomeSection = useStudioStore((s) => s.setHomeSection)
+  const [audioMode, setAudioMode] = useState<(typeof audioModes)[number]>('clone')
+  const active = section === 'audio' || section === 'mv'
+  const mode: Action = section === 'mv' ? 'mv' : audioMode
   const [kit, setKit] = useState<KitStatus>()
   const [sources, setSources] = useState<Partial<Record<Action, Asset>>>({})
   const [idea, setIdea] = useState('')
@@ -112,7 +116,9 @@ export function StudioMediaView({ active }: { active: boolean }) {
   const [recent, setRecent] = useState<GenerationRecord[]>([])
   const [results, setResults] = useState<StudioMediaResult[]>([])
   const [selected, setSelected] = useState('')
-  const [error, setError] = useState('')
+  const [failure, setFailure] = useState<{ mode: Action; message: string }>()
+  const error = failure?.mode === mode ? failure.message : ''
+  const setError = useCallback((message: string) => setFailure({ mode, message }), [mode])
   const [busy, setBusy] = useState<'import' | Action>()
   const [elapsed, setElapsed] = useState(0)
   useEffect(() => {
@@ -137,14 +143,31 @@ export function StudioMediaView({ active }: { active: boolean }) {
     } catch (err) {
       setError(message(err))
     }
-  }, [])
+  }, [setError])
   useEffect(() => {
     if (active) void refresh()
   }, [active, refresh])
   if (!active) return null
 
   const source = sources[mode]
-  const result = results.find((r) => r.file === selected) ?? results[0]
+  const exports = results.filter((r) => (r.action === 'mv') === (mode === 'mv'))
+  const result = exports.find((r) => r.file === selected) ?? exports[0]
+  const voices = results.filter((r) => r.action === 'clone')
+  const useVoice = (voice: StudioMediaResult, next: 'asr' | 'mv') => {
+    if (busy) return
+    setSources((prev) => ({
+      ...prev,
+      [next]: { path: voice.file, label: '配音 · ' + voice.text.slice(0, 36) }
+    }))
+    if (next === 'mv') {
+      setIdea((prev) => (prev.trim() ? prev : voice.text.slice(0, 800)))
+      setDuration(0)
+      if (section !== 'mv') setHomeSection('mv')
+    } else {
+      setAudioMode('asr')
+    }
+    setError('')
+  }
   const audio = kit?.audio
   const needsLlm = mode === 'mv' && !kit?.llamaReady
   const missing =
@@ -201,7 +224,7 @@ export function StudioMediaView({ active }: { active: boolean }) {
         const studio = useStudioStore.getState()
         await studio.refreshProjects()
         const current = useStudioStore.getState()
-        if (current.viewMode !== 'home' || current.homeSection !== 'audio') {
+        if (current.viewMode !== 'home' || current.homeSection !== 'mv') {
           pushToast('success', '分镜已保存，请从全部项目打开「' + project.title + '」')
           return
         }
@@ -227,34 +250,41 @@ export function StudioMediaView({ active }: { active: boolean }) {
     }
   }
   return (
-    <div className="min-w-0 flex-1 overflow-y-auto p-6">
+    <div key={section} className="min-w-0 flex-1 overflow-y-auto p-6">
       <div className="mx-auto max-w-[1340px] space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex gap-1 rounded-2xl bg-[var(--studio-surface-2)] p-1">
-            {(Object.keys(modes) as Action[]).map((key) => {
-              const Icon = modes[key].icon
-              return (
-                <button
-                  key={key}
-                  disabled={!!busy}
-                  aria-pressed={mode === key}
-                  onClick={() => {
-                    setMode(key)
-                    setError('')
-                  }}
-                  className={cn(
-                    'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold',
-                    mode === key
-                      ? 'bg-[var(--studio-surface)] shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  <Icon className="size-4" />
-                  {modes[key].title}
-                </button>
-              )
-            })}
-          </div>
+          {mode === 'mv' ? (
+            <h1 className="flex items-center gap-2 text-lg font-semibold">
+              <IconMovie className="size-5" />
+              {modes.mv.title}
+            </h1>
+          ) : (
+            <div className="flex gap-1 rounded-2xl bg-[var(--studio-surface-2)] p-1">
+              {audioModes.map((key) => {
+                const Icon = modes[key].icon
+                return (
+                  <button
+                    key={key}
+                    disabled={!!busy}
+                    aria-pressed={mode === key}
+                    onClick={() => {
+                      setAudioMode(key)
+                      setError('')
+                    }}
+                    className={cn(
+                      'flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold',
+                      mode === key
+                        ? 'bg-[var(--studio-surface)] shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    <Icon className="size-4" />
+                    {modes[key].title}
+                  </button>
+                )
+              })}
+            </div>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -336,6 +366,26 @@ export function StudioMediaView({ active }: { active: boolean }) {
                   </Button>
                 )}
               </div>
+              {mode === 'mv' && voices.length > 0 && (
+                <select
+                  className={field}
+                  aria-label="从配音结果选择音轨"
+                  value=""
+                  onChange={(e) => {
+                    const voice = voices.find((r) => r.file === e.target.value)
+                    if (voice) useVoice(voice, 'mv')
+                  }}
+                >
+                  <option value="" disabled>
+                    从配音结果选择音轨
+                  </option>
+                  {voices.map((voice) => (
+                    <option key={voice.file} value={voice.file}>
+                      {voice.text.slice(0, 36)} · {new Date(voice.createdAt).toLocaleString()}
+                    </option>
+                  ))}
+                </select>
+              )}
               {source && (
                 <div className="space-y-2 rounded-xl bg-[var(--studio-surface-2)] p-3">
                   <div className="truncate text-sm font-medium" title={source.path}>
@@ -551,15 +601,17 @@ export function StudioMediaView({ active }: { active: boolean }) {
               >
                 {busy === 'import'
                   ? '正在导入…'
-                  : busy === 'mv'
-                    ? '正在分析音轨并编写分镜 · ' + elapsed + ' 秒'
-                    : busy
-                      ? '正在处理，请稍候…'
-                      : mode === 'mv' && autoRender && videoReady
-                        ? '创建项目并逐镜生成'
-                        : modes[mode].submit}
+                  : busy && busy !== mode
+                    ? modes[busy].title + '处理中…'
+                    : busy === 'mv'
+                      ? '正在分析音轨并编写分镜 · ' + elapsed + ' 秒'
+                      : busy
+                        ? '正在处理，请稍候…'
+                        : mode === 'mv' && autoRender && videoReady
+                          ? '创建项目并逐镜生成'
+                          : modes[mode].submit}
               </Button>
-              {busy && busy !== 'import' && (
+              {busy === mode && (
                 <Button
                   variant="secondary"
                   onClick={() => void telaApi.cancelRenderJobs().catch((e) => setError(message(e)))}
@@ -574,56 +626,51 @@ export function StudioMediaView({ active }: { active: boolean }) {
               <ResultPreview
                 busy={!!busy}
                 result={result}
-                reuse={(next) => {
-                  if (busy) return
-                  setSources((prev) => ({
-                    ...prev,
-                    [next]: { path: result.file, label: '配音 · ' + result.text.slice(0, 36) }
-                  }))
-                  if (next === 'mv') {
-                    setIdea((prev) => (prev.trim() ? prev : result.text.slice(0, 800)))
-                    setDuration(0)
-                  }
-                  setMode(next)
-                  setError('')
-                }}
+                reuse={(next) => useVoice(result, next)}
               />
             )}
-            <section className={cn(panel, 'space-y-3')}>
-              <h2 className="font-semibold">最近导出</h2>
-              {mode === 'mv' && (
+            {mode === 'mv' && (
+              <section className={cn(panel, 'space-y-3')}>
+                <h2 className="font-semibold">MV 项目</h2>
                 <p className="text-sm leading-relaxed text-muted-foreground">
-                  MV 会保存为独立项目。可在「全部项目」继续创作，完成后从导演台导出 MP4。
+                  分镜会保存为独立项目。可在导演台继续编辑、逐镜生成并导出 MP4。
                 </p>
-              )}
-              {!results.length ? (
-                <p className="text-sm leading-relaxed text-muted-foreground">
-                  音频和字幕保存在 outputs/studio，MV 工程请从「全部项目」打开。工程文件保存在
-                  projects 目录。
-                </p>
-              ) : (
-                <div className="max-h-72 space-y-1 overflow-y-auto">
-                  {results.map((item) => (
-                    <button
-                      key={item.file}
-                      onClick={() => setSelected(item.file)}
-                      className={cn(
-                        'flex w-full cursor-pointer items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-[var(--studio-surface-2)]',
-                        result?.file === item.file && 'bg-[var(--studio-surface-2)]'
-                      )}
-                    >
-                      <span className="w-12 shrink-0 text-xs font-semibold">
-                        {modes[item.action].format}
-                      </span>
-                      <span className="flex-1 truncate">{item.text}</span>
-                      <span className="text-xs text-muted-foreground">
-                        {new Date(item.createdAt).toLocaleTimeString()}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </section>
+                <Button variant="secondary" size="sm" onClick={() => setHomeSection('projects')}>
+                  查看全部项目
+                </Button>
+              </section>
+            )}
+            {(mode !== 'mv' || exports.length > 0) && (
+              <section className={cn(panel, 'space-y-3')}>
+                <h2 className="font-semibold">{mode === 'mv' ? '以往导出的 MV' : '最近导出'}</h2>
+                {!exports.length ? (
+                  <p className="text-sm leading-relaxed text-muted-foreground">
+                    配音和字幕保存在 outputs/studio 目录。
+                  </p>
+                ) : (
+                  <div className="max-h-72 space-y-1 overflow-y-auto">
+                    {exports.map((item) => (
+                      <button
+                        key={item.file}
+                        onClick={() => setSelected(item.file)}
+                        className={cn(
+                          'flex w-full cursor-pointer items-center gap-3 rounded-lg p-2 text-left text-sm hover:bg-[var(--studio-surface-2)]',
+                          result?.file === item.file && 'bg-[var(--studio-surface-2)]'
+                        )}
+                      >
+                        <span className="w-12 shrink-0 text-xs font-semibold">
+                          {modes[item.action].format}
+                        </span>
+                        <span className="flex-1 truncate">{item.text}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {new Date(item.createdAt).toLocaleTimeString()}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
           </aside>
         </div>
       </div>

@@ -55,7 +55,7 @@ const FALLBACK_TUTORIALS: KitTutorial[] = [
 ]
 
 export function MissingModelsBanner() {
-  const inModels = useStudioStore((s) => s.viewMode === 'home' && (s.homeSection === 'models' || s.homeSection === 'audio'))
+  const inModels = useStudioStore((s) => s.viewMode === 'home' && (s.homeSection === 'models' || s.homeSection === 'audio' || s.homeSection === 'mv'))
   const goHome = useStudioStore((s) => s.goHome)
   const doctor = useStudioStore((s) => s.doctor)
   const refreshDoctor = useStudioStore((s) => s.refreshDoctor)
@@ -302,7 +302,7 @@ export function TutorialsModal({
                   )}
                   本地音频引擎：
                   {kit?.audio?.runtime
-                    ? '已就绪，可在「配音与 MV」中检查所需模型'
+                    ? '已就绪，可在「配音与字幕」中检查所需模型'
                     : '未检测到 tools/audio 下的音频引擎'}
                 </li>
               </ul>

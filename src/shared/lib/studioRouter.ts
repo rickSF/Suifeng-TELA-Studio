@@ -1,6 +1,6 @@
 /**
  * TELA Studio 双向 URL 路由同步器：
- * - WebUI（HTTP/HTTPS）：使用 History API 语义路径（/projects、/quick?tab=upscale&mode=image、/history、/models、/settings、/about、/projects/<id>?shot=<shotId>）
+ * - WebUI（HTTP/HTTPS）：使用 History API 语义路径（/projects、/quick?tab=upscale&mode=image、/audio、/mv、/history、/models、/settings、/about、/projects/<id>?shot=<shotId>）
  * - Tauri 桌面端：使用 Hash 路径（#/quick...），确保桌面端重载永不 404
  * 完整支持浏览器刷新保持当前页、前进/后退与标签页标题同步。
  */
@@ -29,6 +29,7 @@ const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
   'projects',
   'quick',
   'audio',
+  'mv',
   'history',
   'models',
   'settings',
@@ -38,7 +39,8 @@ const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
 const SECTION_TITLES: Record<HomeSection, string> = {
   projects: '全部项目',
   quick: '快速创作',
-  audio: '配音与 MV',
+  audio: '配音与字幕',
+  mv: 'AI 导演 MV',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -82,7 +84,7 @@ export function parseStudioRoute(): StudioRoute {
     }
   }
 
-  // /, /projects, /quick, /audio, /history, /models, /settings, /about
+  // /, /projects, /quick, /audio, /mv, /history, /models, /settings, /about
   const seg = cleanPath.replace(/^\/+/, '').split('/')[0] || 'projects'
   const homeSection: HomeSection = HOME_SECTIONS.has(seg as HomeSection)
     ? (seg as HomeSection)

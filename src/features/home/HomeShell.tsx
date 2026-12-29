@@ -10,6 +10,7 @@ import {
   IconInfoCircle,
   IconMicrophone,
   IconMovie,
+  IconMusic,
   IconPlus,
   IconSettings,
   IconUpload
@@ -43,7 +44,8 @@ interface Props {
 const SECTION_LABELS: Record<HomeSection, string> = {
   projects: '项目工作空间',
   quick: '快速创作工作坊',
-  audio: '配音与 MV',
+  audio: '配音与字幕',
+  mv: 'AI 导演 MV',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -106,8 +108,13 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
     },
     {
       key: 'audio',
-      label: '配音与 MV',
+      label: SECTION_LABELS.audio,
       icon: <IconMicrophone className="size-5" />
+    },
+    {
+      key: 'mv',
+      label: SECTION_LABELS.mv,
+      icon: <IconMusic className="size-5" />
     },
     {
       key: 'history',
@@ -165,7 +172,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
 
       {/* 主界面主体：左侧导航栏 + 右侧内容画布 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <aside className="flex w-64 shrink-0 flex-col justify-between border-r border-[var(--studio-border)] bg-[var(--studio-surface)] p-4">
+        <aside className="flex w-64 shrink-0 flex-col justify-between gap-4 overflow-y-auto border-r border-[var(--studio-border)] bg-[var(--studio-surface)] p-4">
           <div className="flex flex-col gap-5">
             {/* 核心创作按钮 */}
             <div className="flex flex-col gap-2">
@@ -191,6 +198,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
                 return (
                   <button
                     key={item.key}
+                    aria-current={active ? 'page' : undefined}
                     type="button"
                     onClick={() => setHomeSection(item.key)}
                     className={cn(
@@ -311,7 +319,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         <main className="flex min-w-0 flex-1 overflow-hidden">
           {homeSection === 'projects' && <ProjectsHomeView onOpenCreateDialog={openCreateDialog} />}
           {homeSection === 'quick' && <QuickCreateView />}
-          <StudioMediaView active={homeSection === 'audio'} />
+          <StudioMediaView section={homeSection} />
           {homeSection === 'history' && <GenerationHistoryView />}
           {homeSection === 'models' && <ModelCenterView />}
           {homeSection === 'settings' && <SettingsView theme={theme} onSetTheme={onSetTheme} />}
