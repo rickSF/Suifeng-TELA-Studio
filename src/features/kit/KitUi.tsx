@@ -1,3 +1,4 @@
+import { kitModels } from './models'
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -72,27 +73,19 @@ export function MissingModelsBanner() {
       .catch(() => {})
   }, [])
 
-  const missing = useMemo(() => {
+  const [filter, setFilter] = useState('全部')
+  const groups = useMemo(() => {
     if (!doctor) return []
-    const inv = doctor.inventory
-    const list: string[] = []
-    if (!inv.videoReady && inv.missingForVideo?.length) {
-      list.push(...inv.missingForVideo)
-    }
-    if (!inv.hasH3Image && !inv.hasIdeogram) {
-      list.push(
-        'diffusion_models\\minimax_h3_image_pruned_bf16.safetensors',
-        'diffusion_models\\ideogram_4.6_int8_convrot.safetensors'
-      )
-    }
-    if (!inv.hasImageVae) list.push('vae\\minimax_h3_image_vae_fp16.safetensors')
-    if (!inv.hasTextEncoder) {
-      list.push('text_encoders\\qwen3vl_32b_minimax_h3_int8_convrot.safetensors')
-    }
-    return Array.from(new Set(list))
+    const files = kitModels(doctor.inventory)
+    return [
+      { name: 'H3 视频', files: files.video },
+      { name: 'H3 图片', files: files.h3 },
+      { name: 'Ideogram 4.6', files: files.ideogram }
+    ]
   }, [doctor])
-
-  if (hidden || !doctor || missing.length === 0) return null
+  const missing = [...new Set(groups.flatMap(g => g.files))]
+  const shown = groups.find(g => g.name === filter)?.files ?? missing
+  if (hidden || !doctor || !missing.length) return null
 
   const handleRefresh = async () => {
     setBusy(true)
@@ -106,16 +99,30 @@ export function MissingModelsBanner() {
 
   return (
     <div className="pointer-events-none fixed left-1/2 top-16 z-[90] w-[min(920px,calc(100vw-32px))] -translate-x-1/2">
-      <div className="pointer-events-auto flex flex-col gap-2 rounded-2xl border border-amber-500/40 bg-amber-500/12 px-4 py-3 text-[13px] shadow-lg backdrop-blur-md">
+      <div className="pointer-events-auto flex flex-col gap-2 rounded-2xl border border-amber-500/40 bg-[var(--studio-surface)] px-4 py-3 text-[13px] shadow-lg backdrop-blur-md">
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-start gap-2.5">
             <IconAlertTriangle className="mt-0.5 size-4.5 shrink-0 text-amber-500" />
             <div className="min-w-0">
               <div className="font-semibold text-foreground">
-                检测到缺少模型文件（{missing.length} 项），可继续使用已安装的模型
+                按用途补齐模型 · 共缺 {missing.length} 个文件
               </div>
-              <div className="mt-1 max-h-16 overflow-y-auto break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
-                {missing.join('、')}
+              <div className="my-2 flex flex-wrap gap-1" aria-label="按用途检查模型">
+                {[{ name: '全部', files: missing }, ...groups].map(({ name, files }) => (
+                  <button
+                    key={name}
+                    type="button"
+                    aria-pressed={filter === name}
+                    onClick={() => setFilter(name)}
+                    className="cursor-pointer rounded-md border border-[var(--studio-border)] px-2 py-1 text-xs aria-pressed:border-amber-500 aria-pressed:bg-amber-500/10"
+                  >
+                    {name} · {files.length ? `缺 ${files.length} 项` : '已齐全'}
+                  </button>
+                ))}
+              </div>
+              <div className="max-h-20 overflow-y-auto break-all font-mono text-xs leading-relaxed text-muted-foreground">
+                {shown.map(file => <div key={file}>models/{file}</div>)}
+                {!shown.length && <span className="text-emerald-500">该用途所需文件已齐全，可直接使用。</span>}
               </div>
             </div>
           </div>
@@ -142,7 +149,7 @@ export function MissingModelsBanner() {
             刷新模型
           </Button>
           <span className="text-[11.5px] text-muted-foreground">
-            下载后解压到整合包根目录 models\ 下（路径与旧版整合包完全一致，无需重下已有模型）
+            按上面的相对路径放入整合包。已安装的模型无需重复下载。
           </span>
         </div>
       </div>
@@ -159,6 +166,8 @@ export function TutorialsModal({
 }) {
   const [kit, setKit] = useState<KitStatus | null>(null)
   const [loading, setLoading] = useState(false)
+  const inventory = useStudioStore((s) => s.doctor?.inventory)
+  const files = inventory && kitModels(inventory)
 
   useEffect(() => {
     if (!open) return
@@ -185,6 +194,7 @@ export function TutorialsModal({
 
   return createPortal(
     <div
+      role="dialog" aria-label="使用教程与资源下载" aria-modal="true"
       className="fixed inset-0 z-[130] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onOpenChange(false)
@@ -205,6 +215,7 @@ export function TutorialsModal({
           </div>
           <button
             type="button"
+            aria-label="关闭教程"
             onClick={() => onOpenChange(false)}
             className="rounded-lg p-1.5 text-muted-foreground hover:bg-[var(--studio-surface-2)] hover:text-foreground cursor-pointer"
           >
@@ -260,6 +271,14 @@ export function TutorialsModal({
               <div>正在检查本地组件…</div>
             ) : (
               <ul className="space-y-1.5">
+                {files && [
+                  ['H3 视频', files.video], ['H3 图片', files.h3], ['Ideogram 4.6', files.ideogram]
+                ].map(([name, list]) => (
+                  <li key={String(name)} className="flex items-center gap-2">
+                    {list.length ? <IconAlertTriangle className="size-4 text-amber-500" /> : <IconCheck className="size-4 text-emerald-500" />}
+                    {name} · {list.length ? `缺 ${list.length} 项` : '模型文件齐全'}
+                  </li>
+                ))}
                 <li className="flex items-center gap-2">
                   {kit?.llamaReady ? (
                     <IconCheck className="size-4 text-emerald-500" />
@@ -309,6 +328,7 @@ export function PromptOptimizeButton({
   const [error, setError] = useState('')
   const [meta, setMeta] = useState('')
   const [copied, setCopied] = useState(false)
+  const [quarkUrl, setQuarkUrl] = useState(DEFAULT_QUARK)
 
   useEffect(() => {
     if (!open) return
@@ -316,6 +336,7 @@ export function PromptOptimizeButton({
     setError('')
     setMeta('')
     setCopied(false)
+    void telaApi.getKitStatus().then(s => setQuarkUrl(s.quarkUrl || DEFAULT_QUARK)).catch(() => {})
   }, [open])
 
   const run = async () => {
@@ -353,7 +374,7 @@ export function PromptOptimizeButton({
         type="button"
         onClick={() => setOpen(true)}
         className="inline-flex items-center gap-1 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-2 py-1 text-[11.5px] font-semibold text-[var(--studio-accent)] transition hover:border-[var(--studio-accent)] hover:bg-[var(--studio-surface-3)] cursor-pointer"
-        title="用本地 Qwen 模型扩写 / 润色 / 中译英（首次加载约 20–40 秒）"
+        title="用本地 Qwen 模型扩写 / 润色 / 中译英（仅在本机运行）"
       >
         <IconSparkles className="size-3.5" />
         AI 优化
@@ -466,7 +487,7 @@ export function PromptOptimizeButton({
 
                 {busy && (
                   <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-                    正在加载本地 Qwen 模型并生成提示词…首次加载约 20–40 秒，之后几秒即可完成。生成前会自动释放占用显存的提示词模型。
+                    正在加载本地 Qwen 模型并生成提示词…首次使用需要加载模型，耗时取决于显卡和文本长度。开始渲染前会自动释放显存。
                   </div>
                 )}
 
@@ -478,7 +499,7 @@ export function PromptOptimizeButton({
                         <Button
                           size="xs"
                           variant="secondary"
-                          onClick={() => void telaApi.openExternalUrl(DEFAULT_QUARK)}
+                          onClick={() => void telaApi.openExternalUrl(quarkUrl)}
                         >
                           <IconCloudDownload className="size-3.5" />
                           打开夸克网盘下载 models\llm

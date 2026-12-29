@@ -105,7 +105,7 @@ fn load_manifest(root: &Path) -> KitManifest {
     let p = root.join("kit-config.json");
     std::fs::read_to_string(p)
         .ok()
-        .and_then(|s| serde_json::from_str::<KitManifest>(&s).ok())
+        .and_then(|s| serde_json::from_str::<KitManifest>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default()
 }
 
@@ -243,9 +243,29 @@ pub async fn launch_legacy_desktop(state: &AppState) -> AppResult<()> {
         )
     })?;
     // 释放本地 LLM 占用的显存，再交给旧版工具箱启动。
-    stop_llama().await;
+    let _guard = state.render_ctrl.acquire_gpu("启动旧版工具箱").await;
+    if state.supervisor.connection_info().await.is_some() {
+        state.supervisor.free_vram().await?;
+    }
 
     let legacy_dir = exe.parent().unwrap_or(root);
+    #[cfg(windows)]
+    {
+        let setup = legacy_dir.join("portable-setup.ps1");
+        if setup.is_file() {
+            let result = crate::process::silent_tokio_cmd("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(setup).arg("-Root").arg(root)
+                .env("TELA_MODELS", &state.paths.models_dir)
+                .output().await.map_err(|e| AppError::msg(format!("无法初始化旧版工具箱：{e}")))?;
+            if result.status.code() == Some(10) {
+                return Err(AppError::msg("旧版工具箱已在运行，请切换至已打开的窗口。"));
+            }
+            if !result.status.success() {
+                return Err(AppError::msg(format!("旧版便携配置初始化失败：{}", String::from_utf8_lossy(&result.stderr))));
+            }
+        }
+    }
     let mut cmd = Command::new(&exe);
     cmd.current_dir(legacy_dir);
     cmd.env("TELA_DATA_DIR", root.join("TelaDesktop").join("data"));
@@ -277,7 +297,7 @@ struct LlamaRuntime {
     child: Option<Child>,
     port: Option<u16>,
     key: Option<String>,
-    log_path: Option<PathBuf>,
+    job: Option<crate::tela::job_object::WinJobObject>,
 }
 
 static LLAMA: Lazy<Mutex<LlamaRuntime>> = Lazy::new(|| {
@@ -285,7 +305,7 @@ static LLAMA: Lazy<Mutex<LlamaRuntime>> = Lazy::new(|| {
         child: None,
         port: None,
         key: None,
-        log_path: None,
+        job: None,
     })
 });
 
@@ -324,7 +344,7 @@ async fn stop_llama() {
     }
     guard.port = None;
     guard.key = None;
-    guard.log_path = None;
+    guard.job = None;
 }
 
 async fn ensure_llama_started(
@@ -354,7 +374,7 @@ async fn ensure_llama_started(
     }
     guard.port = None;
     guard.key = None;
-    guard.log_path = None;
+    guard.job = None;
 
     let port = pick_free_port()?;
     let log_dir = root.join("data").join("logs");
@@ -371,7 +391,9 @@ async fn ensure_llama_started(
     cmd.arg("-m")
         .arg(model)
         .arg("-c")
-        .arg("16384")
+        .arg("4096")
+        .arg("--parallel")
+        .arg("1")
         .arg("-ngl")
         .arg("99")
         .arg("--host")
@@ -395,7 +417,10 @@ async fn ensure_llama_started(
         .spawn()
         .map_err(|e| AppError::msg(format!("启动本地提示词模型失败: {e}")))?;
 
+    let job = crate::tela::job_object::WinJobObject::new();
+    if let Some(j) = &job { j.assign_pid(child.id()); }
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| AppError::msg(format!("初始化 HTTP 客户端失败: {e}")))?;
@@ -422,7 +447,7 @@ async fn ensure_llama_started(
                 guard.child = Some(child);
                 guard.port = Some(port);
                 guard.key = Some(key);
-                guard.log_path = Some(log_path);
+                guard.job = job;
                 return Ok(port);
             }
         }
@@ -532,9 +557,19 @@ pub async fn optimize_prompt(
         _ => "video",
     };
 
-    let port = ensure_llama_started(&root, &server, &model, mmproj.as_deref()).await?;
+    if state.render_ctrl.is_busy() {
+        return Err(AppError::msg("正在生成，请在任务结束后再优化提示词。"));
+    }
+    let _guard = state.render_ctrl.acquire_prompt().await;
+    if state.supervisor.connection_info().await.is_some() {
+        state.supervisor.free_vram().await?;
+    }
+    // 输入只有文本，默认无需加载视觉投影模型，避免浪费显存或配错 GGUF。
+    let explicit_mmproj = manifest.llm_mmproj.as_ref().and(mmproj.as_deref());
+    let port = ensure_llama_started(&root, &server, &model, explicit_mmproj).await?;
     let started = Instant::now();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| AppError::msg(format!("初始化 HTTP 客户端失败: {e}")))?;
@@ -588,15 +623,9 @@ pub async fn optimize_prompt(
 
 /// 渲染/启动引擎前释放本地提示词模型显存（对齐 TelaDesktop 的 unloadBeforeRender）。
 pub async fn release_before_gpu_work() {
-    let mut guard = LLAMA.lock().await;
-    if let Some(mut child) = guard.child.take() {
-        kill_child(&mut child);
-    }
-    guard.port = None;
-    guard.key = None;
-    guard.log_path = None;
+    stop_llama().await;
 }
 
 pub async fn shutdown_llama() {
-    release_before_gpu_work().await;
+    stop_llama().await;
 }

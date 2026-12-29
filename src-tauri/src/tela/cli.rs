@@ -397,13 +397,9 @@ pub fn build_cli_render_args(
         args.push("--ram-budget".into());
         args.push(cfg.ram_budget.clone());
     }
-    if cfg.quant_profile == "w4a8" {
-        args.push("--quant".into());
-        args.push("dit=w4a8".into());
-    } else if cfg.quant_profile == "nvfp4" {
-        args.push("--quant".into());
-        args.push("dit=nvfp4".into());
-    }
+    crate::tela::supervisor::append_model_quant(
+        &mut args, cfg, body.get("model").and_then(Value::as_str).unwrap_or_default(),
+    );
     if !is_image_output && cfg.video_vae_precision == "fp16" {
         args.push("--quant".into());
         args.push("vae-video-dec=fp16".into());
@@ -852,5 +848,20 @@ mod tests {
             r#"{"error":{"message":"option 'dwd-adapter' is not allowed over HTTP"}}"#
         ));
         assert!(!is_http_option_disallowed("invalid request"));
+    }
+
+    #[test]
+    fn image_quant_follows_each_checkpoint_without_changing_the_h3_profile() {
+        for profile in ["w4a8", "nvfp4"] {
+            let mut cfg = AppConfig::default();
+            cfg.quant_profile = profile.into();
+            for model in ["ideogram_4.6_int8_convrot", "minimax_h3_image", "ideogram_4.6_bf16"] {
+                let body = json!({"model":model, "prompt":"a boat"});
+                let args = build_cli_render_args(&body, &cfg, Path::new("out.png"), true, None, None, None);
+                let expected = if model.ends_with("bf16") { "bf16" } else if model.starts_with("ideogram") { "int8" } else { profile };
+                assert_eq!(args.iter().filter(|a| a.starts_with("dit=")).collect::<Vec<_>>(), vec![&format!("dit={expected}")]);
+                assert_eq!(args.contains(&"--frames".to_string()), !model.starts_with("ideogram"));
+            }
+        }
     }
 }

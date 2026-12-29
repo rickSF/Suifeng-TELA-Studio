@@ -153,7 +153,7 @@ pub async fn execute_image_pass(
     }
 
     let (port, api_key) = supervisor
-        .ensure_started(cfg)
+        .ensure_started_for(cfg, Some(selected_model))
         .await
         .map_err(|error| ImagePassFailure {
             error,

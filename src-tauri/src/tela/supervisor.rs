@@ -131,6 +131,17 @@ pub struct TelaSupervisor {
     gpu_cache: Mutex<Option<(Instant, LiveGpuMetrics)>>,
 }
 
+// Ideogram 4.6 的官方预设仅支持 BF16/INT8。不要把 H3 的低显存档带入新任务。
+pub(crate) fn append_model_quant(args: &mut Vec<String>, cfg: &AppConfig, model: &str) {
+    let low = model.to_ascii_lowercase();
+    if low.contains("ideogram") {
+        let dit = if low.contains("bf16") { "dit=bf16" } else { "dit=int8" };
+        args.extend(["--quant".into(), dit.into(), "--quant".into(), "text=int8".into()]);
+    } else if matches!(cfg.quant_profile.as_str(), "w4a8" | "nvfp4") {
+        args.extend(["--quant".into(), format!("dit={}", cfg.quant_profile)]);
+    }
+}
+
 impl TelaSupervisor {
     pub fn new(paths: AppPaths) -> Self {
         let http = reqwest::Client::builder()
@@ -187,12 +198,22 @@ impl TelaSupervisor {
     }
 
     pub async fn ensure_started(&self, cfg: &AppConfig) -> AppResult<(u16, String)> {
+        self.ensure_started_for(cfg, None).await
+    }
+
+    // 图像服务以实际请求的模型启动。即使只装了静图模型也可以使用，切换时重建服务参数。
+    pub(crate) async fn ensure_started_for(
+        &self, cfg: &AppConfig, requested: Option<&str>,
+    ) -> AppResult<(u16, String)> {
         let inv = scan_model_inventory(&self.paths, cfg);
-        let use_vae_fp16 = cfg.video_vae_precision == "fp16" && inv.has_video_vae_fp16;
-        let default_ckpt = inv
-            .default_ref2va
+        let default_ckpt = requested.map(str::to_owned)
+            .or(inv.default_ref2va)
             .or(inv.default_fl2va)
-            .ok_or_else(|| AppError::msg("未找到可用的视频主模型，请先在「模型中心」下载或关联已有模型目录"))?;
+            .or(inv.default_h3_image)
+            .or(inv.default_ideogram)
+            .ok_or_else(|| AppError::msg("未找到可用的主模型，请在「使用教程」中按用途补齐模型"))?;
+        let use_vae_fp16 = requested.is_none() && cfg.video_vae_precision == "fp16"
+            && inv.has_video_vae_fp16 && !default_ckpt.to_ascii_lowercase().contains("ideogram");
 
         let fp = self.compute_fingerprint(cfg, &default_ckpt, use_vae_fp16);
 
@@ -269,13 +290,7 @@ impl TelaSupervisor {
             args.push("--ram-budget".into());
             args.push(cfg.ram_budget.clone());
         }
-        if cfg.quant_profile == "w4a8" {
-            args.push("--quant".into());
-            args.push("dit=w4a8".into());
-        } else if cfg.quant_profile == "nvfp4" {
-            args.push("--quant".into());
-            args.push("dit=nvfp4".into());
-        }
+        append_model_quant(&mut args, cfg, default_ckpt);
         if use_vae_fp16 {
             args.push("--quant".into());
             args.push("vae-video-dec=fp16".into());

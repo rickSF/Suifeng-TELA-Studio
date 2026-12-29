@@ -122,7 +122,7 @@ pub async fn generate_workshop_image_with_source(
         .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先前往「模型中心」安装核心权重"))?;
     let caps = ImageModelCaps::from_model(&resolved_model);
 
-    let mut options: Vec<String> = vec!["lora=none".to_string()];
+    let mut options: Vec<String> = if caps.is_ideogram { vec![] } else { vec!["lora=none".into()] };
     let mut body = json!({
         "model": resolved_model,
         "prompt": req.prompt.trim(),

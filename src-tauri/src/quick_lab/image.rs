@@ -108,7 +108,7 @@ pub async fn run_quick_image_with_source(
     let mut copied_src_abs: Option<PathBuf> = None;
     let mut extra_ref_abs: Vec<String> = Vec::new();
     let mut extra_ref_rels: Vec<String> = Vec::new();
-    let mut options: Vec<String> = vec!["lora=none".to_string()];
+    let mut options: Vec<String> = if caps.is_ideogram { vec![] } else { vec!["lora=none".into()] };
 
     if use_native_latent_upscaler {
         if let Some(lat_up) = inv.default_latent_upscaler_3d.as_deref() {

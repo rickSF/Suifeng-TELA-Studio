@@ -50,6 +50,7 @@ impl RenderController {
     /// 排队获取 GPU 独占锁，拿锁后才重置取消标志与活动任务 ID，避免干扰前一个运行中的任务。
     pub async fn acquire_gpu(&self, label: impl Into<String>) -> RenderRunGuard {
         let permit = self.gpu_lock.clone().lock_owned().await;
+        crate::commands::release_before_gpu_work().await;
         self.cancelled.store(false, Ordering::SeqCst);
         *self.active_job_id.lock().await = None;
         self.busy.store(true, Ordering::SeqCst);
@@ -59,6 +60,10 @@ impl RenderController {
             busy: self.busy.clone(),
             current_label: self.current_label.clone(),
         }
+    }
+
+    pub(crate) async fn acquire_prompt(&self) -> OwnedMutexGuard<()> {
+        self.gpu_lock.clone().lock_owned().await
     }
 
     pub fn is_busy(&self) -> bool {

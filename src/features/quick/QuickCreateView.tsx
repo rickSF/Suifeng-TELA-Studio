@@ -44,6 +44,7 @@ import {
   GenerationDetailModal,
   quickItemToFallbackRecord
 } from '@/features/history/GenerationDetailModal'
+import { imageChoice, kitModels } from '@/features/kit/models'
 import { PromptOptimizeButton } from '@/features/kit/KitUi'
 import {
   MentionPromptEditor,
@@ -224,8 +225,9 @@ export const QuickCreateView: React.FC = () => {
   const hasSeedvr23b = Boolean(doctor?.inventory.hasSeedvr23b ?? doctor?.inventory.hasSeedvr2)
   const hasSeedvr27b = Boolean(doctor?.inventory.hasSeedvr27b)
   const hasTaomateRefvsr = Boolean(doctor?.inventory.hasTaomateRefvsr)
-  const hasIdeogram = Boolean(doctor?.inventory.hasIdeogram)
-  const hasH3Image = Boolean(doctor?.inventory.hasH3Image)
+  const kitFiles = useMemo(() => doctor && kitModels(doctor.inventory), [doctor])
+  const hasIdeogram = kitFiles?.ideogram.length === 0
+  const hasH3Image = kitFiles?.h3.length === 0
   const hasAnyflow2 = Boolean(doctor?.inventory.hasAnyflow2)
   const hasPih34step = Boolean(doctor?.inventory.hasPih34step)
   const hasPih32step = Boolean(doctor?.inventory.hasPih32step)
@@ -465,10 +467,12 @@ export const QuickCreateView: React.FC = () => {
   const [imgSeed, setImgSeed] = useState(
     typeof savedDraft.imgSeed === 'string' ? savedDraft.imgSeed : ''
   )
-  const effectiveImgIsIdeogram =
-    imgModel === 'ideogram' || (imgModel === 'auto' && imgMode === 'edit' && hasIdeogram)
-  const effectiveImgIsH3Image =
-    imgModel === 'h3_image' || (imgModel === 'auto' && imgMode === 'generate' && hasH3Image)
+  const selectedImage = kitFiles && imageChoice(kitFiles, imgModel, imgMode === 'edit')
+  const effectiveImgIsIdeogram = selectedImage === 'ideogram'
+  const effectiveImgIsH3Image = selectedImage === 'h3_image'
+  useEffect(() => {
+    if (kitFiles && imgModel !== 'auto' && imgModel !== selectedImage) setImgModel('auto')
+  }, [kitFiles, imgModel, selectedImage])
 
   // 超清参数（支持切换「图片超清 / 视频超清」并保留各自已选素材与细粒度参数）
   const [upMediaMode, setUpMediaMode] = useState<'image' | 'video'>(initialUpMode)
@@ -946,9 +950,9 @@ export const QuickCreateView: React.FC = () => {
         prompt: imgPrompt.trim(),
         aspectRatio: imgRatio,
         megapixels: effectiveImgIsH3Image ? imgMp : Math.min(4.0, imgMp),
-        model: imgModel === 'auto' ? null : imgModel,
+        model: selectedImage ?? doctor?.inventory.defaultRef2va ?? doctor?.inventory.defaultFl2va ?? null,
         sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
-        refImagePaths: imgRefPaths,
+        refImagePaths: effectiveImgIsIdeogram || imgMode === 'edit' ? imgRefPaths : [],
         snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null,
         secondPass: imgSecondPass,
         secondPassScale: imgSecondPass ? imgSecondPassScale : undefined,
@@ -2256,6 +2260,11 @@ export const QuickCreateView: React.FC = () => {
               {(hasH3Image || hasIdeogram) && (
                 <div className="flex flex-col gap-1.5">
                   <span className="text-sm font-semibold text-foreground">生图模型</span>
+                  <div className="text-[11px] leading-4 text-muted-foreground">
+                    {effectiveImgIsIdeogram
+                      ? 'Ideogram 4.6 · Qwen3-VL 8B · Flux.2 VAE'
+                      : 'H3 图片 · Qwen3-VL 32B · H3 Image VAE'}
+                  </div>
                   <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-semibold">
                     {(
                       [

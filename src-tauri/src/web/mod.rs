@@ -195,6 +195,7 @@ pub async fn run_server() {
         .expect("WebUI server error");
 
     eprintln!("[TELA Studio WebUI] Shutting down MCP and TELA engine...");
+    crate::commands::shutdown_llama().await;
     mcp_service.stop().await;
     supervisor.stop().await;
 }

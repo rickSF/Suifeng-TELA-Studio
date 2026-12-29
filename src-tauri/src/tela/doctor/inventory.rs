@@ -185,7 +185,10 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
 
     let has_text_encoder = text_encoders
         .iter()
-        .any(|m| m.to_lowercase().contains("qwen3vl"));
+        .any(|m| {
+            let name = m.to_ascii_lowercase().replace(['-', '_'], "");
+            name.contains("qwen3vl32b") || (name.contains("minimaxh3") && !name.contains("8b"))
+        });
     let has_video_vae = vaes
         .iter()
         .any(|m| m.to_lowercase().contains("minimax_h3_video_vae") && m.to_lowercase().contains("int8"));
@@ -258,7 +261,7 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         missing.push("视频核心主模型（MiniMax-H3 Ref2VA 或 FL2VA）".to_string());
     }
     if !has_text_encoder {
-        missing.push("文本理解编码器（Qwen3-VL）".to_string());
+        missing.push("H3 文本编码器（Qwen3-VL 32B）".to_string());
     }
     if !has_video_vae {
         if has_video_vae_any {
