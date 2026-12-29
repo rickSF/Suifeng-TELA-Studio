@@ -12,7 +12,7 @@
     },
     "telaStudio": {
       "version": "0.1.0",
-      "commit": "56dd8901d7a4daaf985afd2e5f27efcddf6ae96f",
+      "commit": "1901e7ed9f907445985223c1e47446eb30d316b1",
       "upstream": "https://github.com/SmartRick/TelaStudio",
       "artifact": "TelaStudio.exe",
       "branch": "main",
@@ -25,9 +25,9 @@
     }
   },
   "customLayer": {
-    "version": "1.2.0-dev",
+    "version": "1.2.1-dev",
     "config": "kit-config.json",
-    "notes": "Windows 本机验收。配音与字幕、AI 导演 MV 独立导航，关于我们提供随风与三个上游地址，保留许可和致谢。未打包。",
+    "notes": "Windows 本机验收。优先识别可用的图片或视频方案，完善生图状态和 MV 原声提示。未打包。",
     "audioRuntime": "tools/audio/0.9.9/audiocpp_cli.exe"
   }
 }
