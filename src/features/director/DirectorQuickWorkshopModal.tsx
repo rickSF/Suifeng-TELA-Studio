@@ -1,5 +1,6 @@
-import React, { useState } from 'react'
-import { Check, History, Loader2, Plus, Sparkles, Upload, X } from 'lucide-react'
+import { enqueue, useQueue, pending } from '@/stores/renderQueue'
+import React, { useEffect, useState } from 'react'
+import { Check, History, Plus, Sparkles, Upload, X } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/input'
@@ -12,7 +13,7 @@ import { StudioImage } from '@pixlab-studio/studio'
 import {
   computeImageDimensions,
   createAssetId,
-  getNextSlotIndex
+  getNextSlotIndexForProject
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type { DirectorMediaRef, HistoryAssetItem } from '@/shared/types/director'
@@ -43,13 +44,30 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
   const [secondPass, setSecondPass] = useState(false)
   const [secondPassScale, setSecondPassScale] = useState<number>(1.5)
   const [secondPassDenoise, setSecondPassDenoise] = useState<number>(0.38)
-  const [generating, setGenerating] = useState(false)
-  const [result, setResult] = useState<{ media: DirectorMediaRef; url: string } | null>(null)
+  const [ticket, setTicket] = useState<string>()
+  const result = useQueue(s => s.workshop?.id === ticket ? s.workshop?.item : undefined)
+  const generating = useQueue(s => s.rows.some(r => r.id === ticket && pending(r)))
   const [historyPickerTarget, setHistoryPickerTarget] = useState<'source' | 'refs' | null>(null)
   const effectiveIsIdeogram =
     imageModel === 'ideogram' || (imageModel === 'auto' && mode === 'edit' && hasIdeogram)
   const effectiveIsH3Image =
     imageModel === 'h3_image' || (imageModel === 'auto' && mode === 'generate' && hasH3Image)
+
+  // 切换工程时清空跨工程瞬态（避免把旧工程的 relPath 写入新工程）
+  useEffect(() => {
+    setTicket(undefined)
+    setSourceMedia(null)
+    setRefRelPaths([])
+    setPrompt('')
+    setHistoryPickerTarget(null)
+  }, [project?.id])
+
+  // 重新打开或切换插入目标时清理上次结果预览
+  useEffect(() => {
+    if (open) {
+      setTicket(undefined)
+    }
+  }, [open, target])
 
   if (!project) return null
 
@@ -120,9 +138,8 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
       pushToast('error', '请先选择需要修改的原图')
       return
     }
-    setGenerating(true)
-    try {
-      const res = await telaApi.generateWorkshopImage({
+    const id = enqueue([{ title: prompt.trim(), detail: dims.width + ' × ' + dims.height,
+      projectId: project.id, projectName: project.title, work: { kind: 'workshop', request: {
         projectId: project.id,
         mode,
         prompt: prompt.trim(),
@@ -135,13 +152,8 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
         secondPass,
         secondPassScale: secondPass ? secondPassScale : undefined,
         secondPassDenoise: secondPass ? secondPassDenoise : undefined
-      })
-      setResult({ media: res.media, url: res.url })
-    } catch (err) {
-      pushToast('error', String(err))
-    } finally {
-      setGenerating(false)
-    }
+      } } }])
+    if (id) setTicket(id)
   }
 
   const handleApply = () => {
@@ -156,7 +168,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
             {
               id: createAssetId(),
               kind: 'image',
-              slotIndex: getNextSlotIndex(p.shared.images, 0),
+              slotIndex: getNextSlotIndexForProject(p, 'image'),
               alias: prompt.trim().slice(0, 10) || 'AI素材',
               relPath: result.media.relPath,
               originalName: result.media.originalName
@@ -166,12 +178,21 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
       }))
       pushToast('success', '已添加到剧组图片库')
     } else if (target === 'startFrame') {
-      updateActiveShot((s) => ({ ...s, startFrame: result.media }))
+      updateActiveShot((s) => ({
+        ...s,
+        startFrame: result.media,
+        mode: s.endFrame?.relPath ? 'fl2v' : s.mode === 't2v' || s.mode === 'r2v' ? 'i2v' : s.mode
+      }))
       pushToast('success', '已设为当前分镜首帧')
     } else {
-      updateActiveShot((s) => ({ ...s, endFrame: result.media }))
+      updateActiveShot((s) => ({
+        ...s,
+        endFrame: result.media,
+        mode: 'fl2v'
+      }))
       pushToast('success', '已设为当前分镜尾帧')
     }
+    setTicket(undefined)
     onClose()
   }
 
@@ -191,8 +212,8 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
 
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="max-w-3xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90vh] max-w-3xl flex-col overflow-hidden">
+        <DialogHeader className="shrink-0">
           <div className="flex items-center gap-2.5">
             <DialogTitle>AI 快速造图与修图</DialogTitle>
             <Badge variant="secondary" className="font-mono">
@@ -202,7 +223,7 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
           <DialogDescription>生成角色定妆照、场景底图或基于原图快速换装改图</DialogDescription>
         </DialogHeader>
 
-        <div className="grid grid-cols-12 gap-5 pt-2">
+        <div className="grid min-h-0 flex-1 grid-cols-12 gap-5 overflow-y-auto pt-2 pr-1">
           <div className="col-span-5 flex flex-col gap-3">
             <Tabs value={mode} onValueChange={(v) => setMode(v as 'generate' | 'edit')}>
               <TabsList className="w-full grid grid-cols-2">
@@ -446,9 +467,9 @@ export const DirectorQuickWorkshopModal: React.FC<Props> = ({ open, target, onCl
               }
             />
 
-            <Button size="lg" disabled={generating} onClick={handleGenerate} className="w-full">
-              {generating ? <Loader2 className="animate-spin" /> : <Sparkles />}
-              {generating ? '生成中…' : '立即生成'}
+            <Button size="lg" onClick={handleGenerate} className="w-full">
+              <Sparkles />
+              {generating ? '再加入队列' : '生成图片'}
             </Button>
           </div>
 

@@ -56,8 +56,13 @@ impl McpTaskRegistry {
         };
         let mut guard = self.tasks.write().await;
         guard.insert(0, rec);
-        if guard.len() > MAX_RETAINED_TASKS {
-            guard.truncate(MAX_RETAINED_TASKS);
+        // 仅淘汰最旧的非运行中任务，永不驱逐仍在执行的长任务
+        while guard.len() > MAX_RETAINED_TASKS {
+            if let Some(pos) = guard.iter().rposition(|t| t.status != "running") {
+                guard.remove(pos);
+            } else {
+                break;
+            }
         }
         task_id
     }
@@ -151,5 +156,24 @@ mod tests {
         let listed = reg.list(10).await;
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].task_id, t2);
+    }
+
+    #[tokio::test]
+    async fn test_running_task_never_evicted_by_finished_tasks() {
+        let reg = McpTaskRegistry::new();
+        let long_task = reg.create("tela_director_render_shot").await;
+        for _ in 0..120 {
+            let short = reg.create("tela_quick_run_image").await;
+            reg.finish_ok(&short, json!({"ok": true})).await;
+        }
+        assert!(
+            reg.get(&long_task).await.is_some(),
+            "running task must not be evicted when finished tasks exceed cap"
+        );
+        reg.finish_ok(&long_task, json!({"done": 1})).await;
+        assert_eq!(
+            reg.get(&long_task).await.unwrap().status,
+            "succeeded"
+        );
     }
 }

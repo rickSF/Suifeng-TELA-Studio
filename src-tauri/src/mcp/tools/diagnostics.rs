@@ -166,8 +166,12 @@ pub(super) fn apply_shot_patch(shot: &mut DirectorShot, patch: &Value, shared: &
     }
     if let Some(prompt) = patch.get("prompt").and_then(|v| v.as_str()) {
         shot.prompt = normalize_prompt_alias_mentions(prompt, shared, Some(shot));
-        // 若未显式传 mode 且新提示词引用了 <Picture/Video/Audio N>，自动切为 r2v
+        // 仅当分镜仍为纯文生 t2v（且非 Viggle Remake / 无损配音 / 首尾帧）并新引用了 <Picture/Video/Audio N> 时自动切为 r2v，
+        // 绝不静默覆盖已有的 v2v / rv2v / i2v / fl2v 模式
         if patch.get("mode").is_none()
+            && shot.mode == "t2v"
+            && !shot.remake_enabled
+            && !shot.dub_mode
             && shot.start_frame.is_none()
             && shot.end_frame.is_none()
             && Regex::new(r"(?i)<(Picture|Video|Audio)\s+\d+\s*>")
@@ -493,6 +497,72 @@ pub fn build_project_diagnostics(
                     .unwrap_or(false)
                 {
                     errors.push(format!("引用图片「{}」磁盘文件缺失: {}", a.alias, a.rel_path));
+                }
+            }
+            for a in proj.shared.videos.iter().filter(|a| used_vid_slots.contains(&a.slot_index)) {
+                if !paths
+                    .resolve_safe_rel_path(&a.rel_path)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+                {
+                    errors.push(format!("引用视频「{}」磁盘文件缺失: {}", a.alias, a.rel_path));
+                }
+            }
+            for a in proj.shared.audios.iter().filter(|a| used_aud_slots.contains(&a.slot_index)) {
+                if !paths
+                    .resolve_safe_rel_path(&a.rel_path)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+                {
+                    errors.push(format!("引用音频「{}」磁盘文件缺失: {}", a.alias, a.rel_path));
+                }
+            }
+            for (label, list) in [
+                ("本镜参考图", &shot.refs),
+                ("本镜参考视频", &shot.ref_videos),
+                ("本镜参考音频", &shot.ref_audios),
+            ] {
+                for a in list {
+                    if !paths
+                        .resolve_safe_rel_path(&a.rel_path)
+                        .map(|p| p.is_file())
+                        .unwrap_or(false)
+                    {
+                        errors.push(format!("{label}「{}」磁盘文件缺失: {}", a.alias, a.rel_path));
+                    }
+                }
+            }
+            if shot.remake_enabled
+                || shot.dub_mode
+                || matches!(shot.mode.as_str(), "v2v" | "rv2v")
+            {
+                for clip in &proj.source_timeline.clips {
+                    if !paths
+                        .resolve_safe_rel_path(&clip.rel_path)
+                        .map(|p| p.is_file())
+                        .unwrap_or(false)
+                    {
+                        errors.push(format!("源视频文件缺失: {}", clip.rel_path));
+                    }
+                }
+            }
+            if let Some(rm) = shot
+                .refmod_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let clean_rm = rm.trim_end_matches(".safetensors");
+                let rm_path = paths
+                    .models_dir
+                    .join("refmods")
+                    .join(format!("{clean_rm}.safetensors"));
+                if clean_rm.contains('/')
+                    || clean_rm.contains('\\')
+                    || clean_rm.contains("..")
+                    || !rm_path.is_file()
+                {
+                    errors.push(format!("RefMod 角色固定卡文件缺失: {clean_rm}"));
                 }
             }
             if let Some(ctrl) = shot

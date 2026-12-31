@@ -2,8 +2,6 @@
 //! 本地及 ComfyUI 共享模型资产清单扫描、超分器就绪校验与图像模型自动选路
 
 use std::collections::HashSet;
-use std::fs;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -101,47 +99,43 @@ pub struct ModelInventory {
 }
 
 pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory {
-    let mut roots = vec![paths.models_dir.clone()];
-    if let Some(cm) = cfg
-        .comfyui_models_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let p = Path::new(cm).to_path_buf();
-        if p.exists() && !roots.contains(&p) {
-            roots.push(p);
-        }
-    }
-
+    let roots = crate::paths::model_roots(paths, cfg);
     let diffusion_models = collect_safetensors(&roots, &["diffusion_models", "unet"]);
     let text_encoders = collect_safetensors(&roots, &["text_encoders", "clip"]);
     let vaes = collect_safetensors(&roots, &["vae", "vae_approx"]);
     let loras = collect_safetensors(&roots, &["loras"]);
-    let upscalers = collect_safetensors(&roots, &["upscale_models", "latent_upscale_models"]);
+    let upscalers = collect_safetensors(&roots, &["upscale_models", "latent_upscale_models", "SEEDVR2"]);
     let model_patches = collect_safetensors(&roots, &["model_patches"]);
     let refmods = collect_safetensors(&roots, &["refmods"]);
 
-    // TELA 搜索超分器时会同时查找 diffusion_models/ 与 upscale_models/
-    let upscale_candidates = collect_safetensors(&roots, &["upscale_models", "diffusion_models"]);
+    // TELA 搜索超分器时会同时查找 diffusion_models/、upscale_models/ 与 ComfyUI 常见的 SEEDVR2/
+    let upscale_candidates =
+        collect_safetensors(&roots, &["upscale_models", "diffusion_models", "unet", "SEEDVR2"]);
 
-    let default_ref2va = pick_best(
+    let qp = cfg.quant_profile.as_str();
+    let default_ref2va = pick_best_for_quant(
         &diffusion_models,
         &["ref2va", "minimax_h3_ref2va", "minimax-h3-ref2va"],
+        qp,
     );
-    let default_fl2va = pick_best(
+    let default_fl2va = pick_best_for_quant(
         &diffusion_models,
         &["fl2va", "minimax_h3_fl2va", "minimax-h3-fl2va"],
+        qp,
     );
-    let default_fasth3 = pick_best(&diffusion_models, &["fasth3_omniref", "fasth3"]);
-    let default_viggle_swap = pick_best(&diffusion_models, &["viggle_remake_swap", "viggle-remake-swap"]);
-    let default_viggle_edit = pick_best(&diffusion_models, &["viggle_remake_edit", "viggle-remake-edit"]);
-    let default_h3_image = pick_best(
+    let default_fasth3 = pick_best_for_quant(&diffusion_models, &["fasth3_omniref", "fasth3"], qp);
+    let default_viggle_swap =
+        pick_best_for_quant(&diffusion_models, &["viggle_remake_swap", "viggle-remake-swap"], qp);
+    let default_viggle_edit =
+        pick_best_for_quant(&diffusion_models, &["viggle_remake_edit", "viggle-remake-edit"], qp);
+    let default_h3_image = pick_best_for_quant(
         &diffusion_models,
         &["minimax_h3_image", "minimax-h3-image", "h3-image"],
+        qp,
     );
-    let default_ideogram = pick_best(&diffusion_models, &["ideogram_4.6", "ideogram-4.6"]);
-    let default_controlnet = pick_best(&model_patches, &["controlnet"]);
+    let default_ideogram =
+        pick_best_for_quant(&diffusion_models, &["ideogram_4.6", "ideogram-4.6"], qp);
+    let default_controlnet = pick_best_for_quant(&model_patches, &["controlnet"], qp);
 
     let has_h3_image = default_h3_image.is_some();
     let has_ideogram = default_ideogram.is_some();
@@ -184,31 +178,16 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         && default_taomate_upsampler.is_some()
         && (default_ref2va.is_some() || default_fl2va.is_some());
 
-    let has_text_encoder = text_encoders
-        .iter()
-        .any(|m| {
-            let name = m.to_ascii_lowercase().replace(['-', '_'], "");
-            name.contains("qwen3vl32b") || (name.contains("minimaxh3") && !name.contains("8b"))
-        });
-    let has_video_vae = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("minimax_h3_video_vae") && m.to_lowercase().contains("int8"));
-    let has_video_vae_fp16 = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("minimax_h3_video_vae") && m.to_lowercase().contains("fp16"));
-    let has_video_vae_any = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("minimax_h3_video_vae"));
-    let has_audio_vae = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("minimax_h3_audio_vae"));
-    let has_image_vae = vaes.iter().any(|m| {
-        let l = m.to_lowercase();
-        l.contains("ostris_h3_image_vae") || l.contains("minimax_h3_image_vae")
+    let has_text_encoder = crate::tela::engine_models::h3_encoder(&text_encoders, qp).is_some();
+    let has_vae = |role: &str| vaes.iter().any(|name| {
+        name.to_ascii_lowercase().trim_end_matches(".safetensors").replace(['-', '_'], "") == role
     });
-    let has_preview_tae = vaes
-        .iter()
-        .any(|m| m.to_lowercase().contains("taeh3"));
+    let has_video_vae = has_vae("minimaxh3videovaeint8convrot");
+    let has_video_vae_fp16 = has_vae("minimaxh3videovaefp16");
+    let has_video_vae_any = vaes.iter().any(|m| m.to_lowercase().contains("minimax_h3_video_vae"));
+    let has_audio_vae = has_vae("minimaxh3audiovaefp32");
+    let has_image_vae = has_vae("ostrish3imagevaefp16") || has_vae("minimaxh3imagevaefp16");
+    let has_preview_tae = has_vae("taeh3decoderint8") || has_vae("taeh3");
 
     // RelayVSR x2 / x4 分别需要对应的主权重与配套 Flash VAE，与 TELA C++ resolve_alias/resolve_vae_path 完全对齐
     let has_relayvsr_x2_dit = upscale_candidates.iter().any(|m| {
@@ -250,16 +229,16 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
 
     let default_ref2va_turbo = pick_best(
         &loras,
-        &["pika_h3_flex_ref2va", "anyflow2_h3_ref2va"],
+        &["pika_h3_flex_turbo_8step_hd_ref2va", "pika_h3_flex_ref2va", "anyflow2_h3_ref2va"],
     );
     let default_fl2va_turbo = pick_best(
         &loras,
-        &["minimax_h3_fl2v_turbo", "anyflow2_h3_t2va"],
+        &["pika_h3_flex_turbo_8step_hd_fl2va", "minimax_h3_fl2v_turbo", "anyflow2_h3_t2va"],
     );
 
     let mut missing = Vec::new();
-    if default_ref2va.is_none() && default_fl2va.is_none() {
-        missing.push("视频核心主模型（MiniMax-H3 Ref2VA 或 FL2VA）".to_string());
+    if default_ref2va.is_none() && default_fl2va.is_none() && default_fasth3.is_none() {
+        missing.push("视频核心主模型（MiniMax-H3 Ref2VA / FL2VA / FastH3）".to_string());
     }
     if !has_text_encoder {
         missing.push("H3 文本编码器（Qwen3-VL 32B）".to_string());
@@ -303,7 +282,7 @@ pub fn scan_model_inventory(paths: &AppPaths, cfg: &AppConfig) -> ModelInventory
         has_taomate_refvsr,
         has_video_vae_fp16,
         has_text_encoder,
-        has_video_vae: has_video_vae_any,
+        has_video_vae,
         has_audio_vae,
         has_image_vae,
         has_preview_tae,
@@ -343,7 +322,14 @@ fn collect_safetensors(roots: &[std::path::PathBuf], subdirs: &[&str]) -> Vec<St
             if !dir.is_dir() {
                 continue;
             }
-            walk_safetensors(&dir, 0, &mut set);
+            crate::paths::visit_model_files(&dir, |p| {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.to_ascii_lowercase().ends_with(".safetensors") {
+                        set.insert(name.to_string());
+                    }
+                }
+                false
+            });
         }
     }
     let mut out: Vec<String> = set.into_iter().collect();
@@ -351,42 +337,66 @@ fn collect_safetensors(roots: &[std::path::PathBuf], subdirs: &[&str]) -> Vec<St
     out
 }
 
-fn walk_safetensors(dir: &Path, depth: usize, out: &mut HashSet<String>) {
-    if depth > 2 {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                walk_safetensors(&p, depth + 1, out);
-            } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name.to_ascii_lowercase().ends_with(".safetensors")
-                    && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-                {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-    }
+fn is_int8_weight(low: &str) -> bool {
+    low.contains("int8")
 }
 
-fn pick_best(list: &[String], keywords: &[&str]) -> Option<String> {
-    // 优先选 INT8 / INT4 / NVFP4 剪枝量化版
+fn is_int4_weight(low: &str) -> bool {
+    low.contains("int4") || low.contains("w4a8") || low.contains("w4a4")
+}
+
+fn is_nvfp4_weight(low: &str) -> bool {
+    low.contains("nvfp4")
+}
+
+/// 按目标量化档位优选权重（避免按 ASCII 排序时 `-int4`/`-nvfp4` 因 `-` < `_` 错误压过 `_int8`）
+pub(crate) fn pick_best_for_quant(
+    list: &[String],
+    keywords: &[&str],
+    quant_profile: &str,
+) -> Option<String> {
+    let q = quant_profile.trim().to_ascii_lowercase();
     for kw in keywords {
-        if let Some(hit) = list.iter().find(|n| {
-            let low = n.to_ascii_lowercase();
-            low.contains(kw) && (low.contains("int8") || low.contains("int4") || low.contains("nvfp4"))
-        }) {
-            return Some(hit.clone());
+        let matches: Vec<&String> = list
+            .iter()
+            .filter(|n| n.to_ascii_lowercase().contains(kw))
+            .collect();
+        if matches.is_empty() {
+            continue;
         }
-    }
-    for kw in keywords {
-        if let Some(hit) = list.iter().find(|n| n.to_ascii_lowercase().contains(kw)) {
-            return Some(hit.clone());
+        let find_tier = |pred: fn(&str) -> bool| -> Option<String> {
+            matches
+                .iter()
+                .find(|n| pred(&n.to_ascii_lowercase()))
+                .map(|s| (*s).clone())
+        };
+        let picked = match q.as_str() {
+            "nvfp4" => find_tier(is_nvfp4_weight)
+                .or_else(|| find_tier(is_int8_weight))
+                .or_else(|| find_tier(is_int4_weight))
+                .or_else(|| Some(matches[0].clone())),
+            "w4a8" | "int4" => find_tier(is_int4_weight)
+                .or_else(|| find_tier(is_int8_weight))
+                .or_else(|| find_tier(|l| !is_nvfp4_weight(l)))
+                .or_else(|| Some(matches[0].clone())),
+            "int8" => find_tier(is_int8_weight)
+                .or_else(|| find_tier(|l| !is_int4_weight(l) && !is_nvfp4_weight(l)))
+                .or_else(|| find_tier(is_int4_weight))
+                .or_else(|| Some(matches[0].clone())),
+            _ => find_tier(is_int8_weight)
+                .or_else(|| find_tier(is_int4_weight))
+                .or_else(|| find_tier(|l| !is_nvfp4_weight(l)))
+                .or_else(|| Some(matches[0].clone())),
+        };
+        if picked.is_some() {
+            return picked;
         }
     }
     None
+}
+
+fn pick_best(list: &[String], keywords: &[&str]) -> Option<String> {
+    pick_best_for_quant(list, keywords, "auto")
 }
 
 /// 校验指定超分引擎（relayvsr / seedvr2 / seedvr2-7b）及其配套 VAE 是否已就绪，
@@ -493,6 +503,59 @@ pub fn is_special_non_style_lora(name: &str) -> bool {
         || low.contains("taomate_refvsr")
 }
 
+/// 严格解析用户显式指定的图像模型：若指定 `"ideogram"` / `"h3_image"` 但本地未安装，明确报错而非静默回落其他模型
+pub fn resolve_image_model_strict(
+    inv: &ModelInventory,
+    requested: Option<&str>,
+    is_edit: bool,
+) -> AppResult<String> {
+    if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        if low != "auto" {
+            if let Some(exact) = inv
+                .diffusion_models
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(raw))
+            {
+                return Ok(exact.clone());
+            }
+            if low.ends_with(".safetensors") {
+                return Ok(raw.to_string());
+            }
+            if low == "ideogram" || low.contains("ideogram") {
+                return inv
+                    .default_ideogram
+                    .clone()
+                    .or_else(|| pick_best(&inv.diffusion_models, &["ideogram_4.6", "ideogram-4.6"]))
+                    .ok_or_else(|| {
+                        AppError::msg(
+                            "未检测到 Ideogram 4.6 图像模型，请先前往「模型中心」安装或切换为「自动」",
+                        )
+                    });
+            }
+            if low == "h3_image" || low == "h3-image" || low.contains("h3_image") {
+                return inv
+                    .default_h3_image
+                    .clone()
+                    .or_else(|| {
+                        pick_best(
+                            &inv.diffusion_models,
+                            &["minimax_h3_image", "minimax-h3-image", "h3-image"],
+                        )
+                    })
+                    .ok_or_else(|| {
+                        AppError::msg(
+                            "未检测到 MiniMax-H3-Image 静帧模型，请先前往「模型中心」安装或切换为「自动」",
+                        )
+                    });
+            }
+            return Ok(raw.to_string());
+        }
+    }
+    pick_best_image_model(inv, is_edit)
+        .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先在「模型中心」安装核心权重"))
+}
+
 /// 为静帧生图 / 修图解析可用的已安装主模型（支持用户显式指定 "auto" | "h3_image" | "ideogram" 或具体文件名）
 pub fn resolve_image_model(
     inv: &ModelInventory,
@@ -502,6 +565,16 @@ pub fn resolve_image_model(
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         let low = raw.to_ascii_lowercase();
         if low != "auto" {
+            if let Some(exact) = inv
+                .diffusion_models
+                .iter()
+                .find(|m| m.eq_ignore_ascii_case(raw))
+            {
+                return Some(exact.clone());
+            }
+            if low.ends_with(".safetensors") {
+                return Some(raw.to_string());
+            }
             if low == "ideogram" || low.contains("ideogram") {
                 if let Some(m) = inv
                     .default_ideogram
@@ -519,12 +592,6 @@ pub fn resolve_image_model(
                 }) {
                     return Some(m);
                 }
-            } else if let Some(exact) = inv
-                .diffusion_models
-                .iter()
-                .find(|m| m.eq_ignore_ascii_case(raw))
-            {
-                return Some(exact.clone());
             } else {
                 return Some(raw.to_string());
             }

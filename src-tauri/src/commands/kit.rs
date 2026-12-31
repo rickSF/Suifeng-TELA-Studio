@@ -51,11 +51,17 @@ pub struct KitStatus {
     pub llm_mmproj_path: Option<String>,
     pub llm_model_name: Option<String>,
     pub llm_dir: String,
+    pub model_assets: Vec<model_assets::ModelAsset>,
 }
+
+mod image_prompt;
+mod magi_prompt;
+pub use image_prompt::ImageContext;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptOptimizeResponse {
+    pub image_count: usize,
     pub text: String,
     pub model: String,
     pub elapsed_ms: u64,
@@ -112,6 +118,19 @@ fn resolve_manifest_path(root: &Path, raw: &str) -> PathBuf {
     }
 }
 
+// Relative paths from portable kit configurations are relative to the kit,
+// even if the audio worker or llama.cpp runs in a different directory.
+pub(super) fn shared_library(root: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim().trim_matches('"').trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let path = resolve_manifest_path(root, raw);
+    // Keep an offline root in the diagnostic "searched" list. No files
+    // become eligible until the library is actually mounted.
+    crate::paths::shared_model_root(path.to_str()?).or_else(|| (!path.exists()).then_some(path))
+}
+
 fn find_llama_server(root: &Path, manifest: &KitManifest) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = manifest.llama_server.as_deref() {
@@ -126,63 +145,8 @@ fn find_llama_server(root: &Path, manifest: &KitManifest) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn find_llm_files(
-    root: &Path,
-    models_dir: &Path,
-    manifest: &KitManifest,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut model: Option<PathBuf> = None;
-    let mut mmproj: Option<PathBuf> = None;
-    if let Some(p) = manifest.llm_model.as_deref() {
-        let pb = resolve_manifest_path(root, p);
-        if pb.is_file() {
-            model = Some(pb);
-        }
-    }
-    if let Some(p) = manifest.llm_mmproj.as_deref() {
-        let pb = resolve_manifest_path(root, p);
-        if pb.is_file() {
-            mmproj = Some(pb);
-        }
-    }
-    let llm_dir = models_dir.join("llm");
-    if model.is_none() || mmproj.is_none() {
-        let mut entries: Vec<(String, u64, PathBuf)> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&llm_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                if !name.to_lowercase().ends_with(".gguf") {
-                    continue;
-                }
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                entries.push((name, size, p));
-            }
-        }
-        if mmproj.is_none() {
-            mmproj = entries
-                .iter()
-                .filter(|(n, _, _)| n.to_lowercase().starts_with("mmproj"))
-                .max_by_key(|(_, s, _)| *s)
-                .map(|(_, _, p)| p.clone());
-        }
-        if model.is_none() {
-            model = entries
-                .iter()
-                .filter(|(n, _, _)| !n.to_lowercase().starts_with("mmproj"))
-                .max_by(|a, b| {
-                    let a_pref = a.0.to_lowercase().contains("qwen3.8") && a.0.to_lowercase().contains("iq3_xs");
-                    let b_pref = b.0.to_lowercase().contains("qwen3.8") && b.0.to_lowercase().contains("iq3_xs");
-                    a_pref.cmp(&b_pref).then(a.1.cmp(&b.1))
-                })
-                .map(|(_, _, p)| p.clone());
-        }
-    }
-    (model, mmproj)
-}
+pub(super) mod prompt_models;
+mod model_assets;
 
 pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
     let root = &state.paths.root_dir;
@@ -193,7 +157,12 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_tutorials);
     let llama = find_llama_server(root, &manifest);
-    let (model, mmproj) = find_llm_files(root, &state.paths.models_dir, &manifest);
+    let files = prompt_models::discover(state, &manifest).await;
+    // Reuse the exact shared root snapshot used to select the prompt pair.
+    let shared = files.searched.get(1).and_then(|dir| dir.parent());
+    let audio = super::studio_media::status(state, shared).await;
+    let model_assets = model_assets::discover(&files, &audio).await?;
+    let model = files.model;
     Ok(KitStatus {
         root_dir: root.to_string_lossy().to_string(),
         quark_url: manifest
@@ -201,17 +170,18 @@ pub async fn get_kit_status(state: &AppState) -> AppResult<KitStatus> {
             .clone()
             .unwrap_or_else(|| DEFAULT_QUARK_URL.to_string()),
         tutorials,
-        audio: super::studio_media::status(&state.paths),
+        audio,
+        model_assets,
         h3_guides: super::h3::guides_available(&state.paths.root_dir),
         llama_ready: llama.is_some() && model.is_some(),
         llama_server_path: llama.map(|p| p.to_string_lossy().to_string()),
         llm_model_path: model.as_ref().map(|p| p.to_string_lossy().to_string()),
-        llm_mmproj_path: mmproj.as_ref().map(|p| p.to_string_lossy().to_string()),
+        llm_mmproj_path: files.projection.as_ref().map(|p| p.to_string_lossy().to_string()),
         llm_model_name: model
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string()),
-        llm_dir: state.paths.models_dir.join("llm").to_string_lossy().to_string(),
+        llm_dir: files.dir.to_string_lossy().to_string(),
     })
 }
 
@@ -316,9 +286,15 @@ async fn ensure_llama_started(
         .arg(if mmproj.is_some() { "8192" } else { "4096" })
         .arg("--parallel")
         .arg("1")
-        .arg("-ngl")
-        .arg("99")
-        .arg("--host")
+        .arg("-ngl");
+    // The 35B GGUF shards together exceed a 24 GiB card. Allow llama.cpp
+    // to choose the layer split using free memory at launch, including mmproj.
+    if model.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with("Qwen4-35B-")) {
+        cmd.args(["auto", "--fit", "on", "--fit-target", "2048", "--no-warmup"]);
+    } else {
+        cmd.arg("99");
+    }
+    cmd.arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
@@ -395,13 +371,51 @@ fn build_system_prompt(kind: &str, action: &str, language: &str) -> String {
 1. 只输出优化后的最终提示词正文，不要解释、不要标题、不要 Markdown 代码块。\n\
 2. 保留原提示词的核心意图与已有约束，不要擅自改变人物数量、服装、色系或敏感设定。\n\
 3. 用自然、具体、可执行的描述扩写细节；避免空泛堆砌形容词和重复词。\n\
-4. 长度控制在 120-320 个英文单词（或等量中文 200-500 字以内）。",
+4. 仅按用户选定的{target_lang}输出描述，画面中指定的原文和对白保留原语种。短指令可简短回答，不增添未要求的人物或情节。",
         action_desc = match action {
             "polish" => "润色：在不改变原意的前提下让描述更准确、更有画面感，结构更清晰。",
             "translate" => "翻译并优化：把中文描述转成自然、地道的英文视觉提示词，可补充合理细节但不能改变原意。",
             _ => "扩写：在保留原意的基础上补充构图、光线、材质、镜头、氛围和细节。",
         }
     )
+}
+
+fn image_language_ok(text: &str, chinese: bool) -> bool {
+    static LITERALS: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?is)<d>.*?</d>|“[^”]*”|"[^"]*"|「[^」]*」|<[^>]+>"#).unwrap()
+    });
+    let prose = LITERALS.replace_all(text, "");
+    let han = prose.chars().filter(|ch| ('\u{3400}'..='\u{9fff}').contains(ch)).count();
+    let latin = prose.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
+    if chinese { han > 0 && latin <= 12 * han + 24 } else { latin > 0 && han == 0 }
+}
+
+async fn ensure_image_language(
+    port: u16, text: String, action: &str, language: &str,
+) -> AppResult<String> {
+    let zh = action != "translate" && language == "zh";
+    if image_language_ok(&text, zh) {
+        return Ok(text);
+    }
+    // Correct only the already grounded description. No second interpretation of the input.
+    let lang = if zh { "简体中文" } else { "English" };
+    let instruction = format!("只将以下图像提示词的叙述改写成{lang}，保留人物数量、物体位置、颜色、编辑范围、引号内文字和对白。不要添加细节、标题或说明，仅返回 JSON 的 prompt 字段。");
+    let fixed = super::h3::structured(
+        port, &instruction, serde_json::json!(text), &["prompt".into()], 1100,
+    ).await?;
+    let result = clean_llm_output(fixed["prompt"].as_str().unwrap_or_default());
+    if !image_language_ok(&result, zh) {
+        return Err(AppError::msg("优化结果没有使用所选语言，已保留原文。请重试或切换输出语言。"));
+    }
+    Ok(result)
+}
+
+#[test]
+fn image_language_preserves_literal_text_and_checks_description() {
+    assert!(!image_language_ok("A white boat with a sign reading “一帆风顺”", true));
+    assert!(image_language_ok("A white boat with a sign reading “一帆风顺”", false));
+    assert!(image_language_ok("白色小船停在写有「HELLO」的码头旁。", true));
+    assert!(!image_language_ok("白色小船停在写有「HELLO」的码头旁。", false));
 }
 
 fn clean_llm_output(raw: &str) -> String {
@@ -442,23 +456,25 @@ pub(super) async fn local_llm(state: &AppState, vision: bool) -> AppResult<(u16,
             "未找到本地提示词模型运行时（llama-server.exe）。请从夸克网盘下载完整整合包，或在「使用教程」中查看下载地址。",
         )
     })?;
-    let (model, mmproj) = find_llm_files(&root, &state.paths.models_dir, &manifest);
-    let model = model.ok_or_else(|| {
+    let files = prompt_models::discover(state, &manifest).await;
+    let model = files.model.ok_or_else(|| {
+        let dirs = files.searched.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
         AppError::msg(format!(
-            "未找到本地提示词模型：请将 GGUF 模型放到 {}（也从夸克网盘 tela整合包/models/llm 下载）。",
-            state.paths.models_dir.join("llm").display()
+            "未找到提示词 GGUF 主模型。请在「模型中心 → 零复制共享模型目录」关联包含 llm 子目录的模型库，或将主模型放入包内 models/llm。\n已检查以下目录\n{dirs}"
         ))
     })?;
-
+    let projection = if vision {
+        Some(files.projection.as_deref().ok_or_else(|| AppError::msg(format!(
+            "未找到读图模型。请将与当前 GGUF 主模型匹配的 mmproj 文件放入同一目录后重试。\n{}",
+            files.dir.display()
+        )))?)
+    } else {
+        None
+    };
     if state.supervisor.connection_info().await.is_some() {
         state.supervisor.free_vram().await?;
     }
     // A text-only server cannot inspect images. Restart it when switching modes.
-    let projection = if vision {
-        Some(mmproj.as_deref().ok_or_else(|| AppError::msg(
-            "未找到读图模型。请将与本地 GGUF 匹配的 mmproj 文件放入 models/llm，然后重试。"
-        ))?)
-    } else { None };
     let port = ensure_llama_started(&root, &server, &model, projection).await?;
     Ok((port, model))
 }
@@ -505,13 +521,15 @@ pub async fn optimize_prompt(
     language: Option<String>,
     kind: Option<String>,
     video: Option<super::h3::VideoContext>,
+    image: Option<ImageContext>,
+    magi_frame: Option<[u32; 3]>,
 ) -> AppResult<PromptOptimizeResponse> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err(AppError::msg("请先输入原始提示词"));
     }
     let action = action.unwrap_or_else(|| "expand".to_string());
-    let language = language.unwrap_or_else(|| "en".to_string());
+    let language = language.unwrap_or_else(|| "zh".to_string());
     let kind = kind.unwrap_or_else(|| "video".to_string());
     let action = match action.to_lowercase().as_str() {
         "polish" => "polish",
@@ -524,6 +542,7 @@ pub async fn optimize_prompt(
         "en"
     };
     let kind = match kind.to_lowercase().as_str() {
+        "magi2" => "magi2",
         "ideogram" => "ideogram",
         "image" => "image",
         _ => "video",
@@ -533,8 +552,25 @@ pub async fn optimize_prompt(
         return Err(AppError::msg("正在生成，请在任务结束后再优化提示词。"));
     }
     let _guard = state.render_ctrl.acquire_prompt().await;
+    if kind == "magi2" {
+        if video.is_some() || image.is_some() {
+            return Err(AppError::msg("当前 MAGI-2 仅支持文生视频。"));
+        }
+        return magi_prompt::optimize(state, &prompt, language, magi_frame.unwrap_or([896,512,2])).await;
+    }
+    if let Some(ctx) = image {
+        if video.is_some() {
+            return Err(AppError::msg("请只提交当前任务使用的参考素材。"));
+        }
+        if ctx.validate(kind)? {
+            return image_prompt::optimize(state, ctx, &prompt, kind, action, language).await;
+        }
+    }
     if kind == "video" {
-        return super::h3::optimize(state, &prompt, video.unwrap_or_default(), action).await;
+        return super::h3::optimize(state, &prompt, video.unwrap_or_default(), action, language).await;
+    }
+    if video.is_some() {
+        return Err(AppError::msg("图片优化收到不匹配的视频素材，请重新选择图片。"));
     }
     let (port,model) = local_llm(state, false).await?;
     let started = Instant::now();
@@ -556,7 +592,9 @@ pub async fn optimize_prompt(
     if text.is_empty() {
         return Err(AppError::msg("提示词模型返回为空，请重试或换一个操作"));
     }
+    let text = ensure_image_language(port, text, action, language).await?;
     Ok(PromptOptimizeResponse {
+        image_count: 0,
         text,
         model: model
             .file_name()

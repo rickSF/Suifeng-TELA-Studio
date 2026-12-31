@@ -13,9 +13,7 @@ use crate::media::ffmpeg;
 use crate::media::server::LocalMediaServer;
 use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::now_ms;
-use crate::quick_lab::store::{
-    push_history_item, quick_dir, resolve_input_path, stage_quick_input,
-};
+use crate::quick_lab::store::{push_history_item, quick_dir, staged_inputs};
 use crate::quick_lab::{
     QuickOutputItem, QuickVideoRequest, MAX_QUICK_REF_AUDIOS, MAX_QUICK_REF_IMAGES,
     MAX_QUICK_REF_VIDEOS,
@@ -141,6 +139,18 @@ pub async fn run_quick_video_with_source(
     };
 
     let inv = scan_model_inventory(paths, cfg);
+    let card = req.refmod_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let strength = req.refmod_strength.unwrap_or(1.0);
+    if let Some(name) = card {
+        if effective_ref_mode == "keyframes" || raw_ff.is_some() || raw_lf.is_some() {
+            return Err(AppError::msg("角色卡与首尾帧不可同时使用，请改选全能参考或移除角色卡"));
+        }
+        if !(0.0..=1.0).contains(&strength) || name.chars().any(|c| c.is_control() || "/\\:".contains(c)) || name.contains("..")
+           || !inv.refmods.iter().any(|f| f.trim_end_matches(".safetensors")==name) {
+            return Err(AppError::msg("当前算力端没有匹配的角色卡或强度无效，请重新选择，强度范围为 0 至 1"));
+        }
+    }
+    let effective_ref_mode = if card.is_some() { "omni" } else { effective_ref_mode };
     let turbo_engine = req
         .turbo_engine
         .as_deref()
@@ -148,7 +158,7 @@ pub async fn run_quick_video_with_source(
         .unwrap_or("auto");
     let wants_fasth3 =
         req.preset == "turbo_draft" && turbo_engine == "fasth3" && effective_ref_mode != "keyframes";
-    let use_ref2va = effective_ref_mode == "omni" && has_any_omni_ref;
+    let use_ref2va = card.is_some() || (effective_ref_mode == "omni" && has_any_omni_ref);
     let model = if wants_fasth3 {
         inv.default_fasth3
             .clone()
@@ -175,7 +185,7 @@ pub async fn run_quick_video_with_source(
     let frames = snap_minimax_frames(req.duration_sec, 24);
     let seed = req
         .seed
-        .filter(|&s| s > 0)
+        .filter(|&s| s >= 0)
         .unwrap_or_else(|| (rand::random::<u32>() as i64 % 2_000_000_000) + 1);
 
     let mut body = json!({
@@ -199,31 +209,24 @@ pub async fn run_quick_video_with_source(
     let mut ref_video_rels: Vec<String> = Vec::new();
     let mut ref_audio_rels: Vec<String> = Vec::new();
 
+    let mut stage = staged_inputs(paths);
     if effective_ref_mode == "keyframes" {
         if let Some(ff) = raw_ff {
-            let p = resolve_input_path(paths, ff)?;
-            first_frame_rel = stage_quick_input(paths, ff)
-                .ok()
-                .or_else(|| paths.to_rel_path(&p));
+            let (rel, p) = stage(ff)?;
+            first_frame_rel = Some(rel);
             obj.insert("first_frame".into(), json!(p.to_string_lossy().to_string()));
         }
         if let Some(lf) = raw_lf {
-            let p = resolve_input_path(paths, lf)?;
-            last_frame_rel = stage_quick_input(paths, lf)
-                .ok()
-                .or_else(|| paths.to_rel_path(&p));
+            let (rel, p) = stage(lf)?;
+            last_frame_rel = Some(rel);
             obj.insert("last_frame".into(), json!(p.to_string_lossy().to_string()));
         }
     } else if effective_ref_mode == "omni" && has_any_omni_ref {
-        let stage_list = |raw_items: &[&str], out_rels: &mut Vec<String>| -> AppResult<Vec<String>> {
+        let mut stage_list = |raw_items: &[&str], out_rels: &mut Vec<String>| -> AppResult<Vec<String>> {
             let mut abs_list = Vec::with_capacity(raw_items.len());
             for rp in raw_items {
-                let p = resolve_input_path(paths, rp)?;
-                if let Ok(rel) = stage_quick_input(paths, rp) {
-                    out_rels.push(rel);
-                } else if let Some(rel) = paths.to_rel_path(&p) {
-                    out_rels.push(rel);
-                }
+                let (rel, p) = stage(rp)?;
+                out_rels.push(rel);
                 abs_list.push(p.to_string_lossy().to_string());
             }
             Ok(abs_list)
@@ -242,7 +245,7 @@ pub async fn run_quick_video_with_source(
         }
     }
 
-    let task_kind = if effective_ref_mode == "omni" && has_any_omni_ref {
+    let task_kind = if use_ref2va {
         if !ref_video_rels.is_empty() && !ref_image_rels.is_empty() {
             "rv2v"
         } else if !ref_video_rels.is_empty() {
@@ -258,6 +261,9 @@ pub async fn run_quick_video_with_source(
         "t2v"
     };
 
+    let pixel_engine = if req.preset == "master_vsr" { "relayvsr" } else { "" };
+    let effective = crate::tela::supervisor::for_upscaler(cfg, pixel_engine);
+    let cfg = effective.as_ref();
     let use_branch_lora = is_4bit_model(&model, &cfg.quant_profile);
     let has_keyframes = first_frame_rel.is_some() || last_frame_rel.is_some();
     let has_ref_videos = !ref_video_rels.is_empty();
@@ -278,6 +284,11 @@ pub async fn run_quick_video_with_source(
         &inv,
     )?;
 
+    if let Some(name) = card {
+        if !is_ref2va {return Err(AppError::msg("角色卡需使用支持 Ref2VA 的视频模型，请到模型中心补齐"));}
+        obj.entry("options").or_insert_with(||json!([])).as_array_mut()
+            .ok_or_else(|| AppError::msg("视频参数格式错误"))?.push(json!(format!("refmod={name}:{strength:.2}")));
+    }
     let _gpu_guard = controller.acquire_gpu("快速创作视频").await;
     submit_quick_video_job(
         app,
@@ -368,7 +379,11 @@ pub(super) async fn submit_quick_video_job(
         rec.ref_audio_rels = hctx.ref_audio_rels.clone();
         rec.source_rel_path = source_rel_path.clone();
         rec.execution_path = Some(exec_path.into());
+        let card = body["options"].as_array().and_then(|o|o.iter().filter_map(Value::as_str)
+            .find_map(|s|s.strip_prefix("refmod="))).and_then(|s|s.rsplit_once(':'));
         rec.extra_params = json!({
+            "refmodId": card.map(|(s,_)|s),
+            "refmodStrength": card.and_then(|(_,s)|s.parse::<f64>().ok()),
             "vramBudget": cfg.vram_budget,
             "quantProfile": cfg.quant_profile,
             "turboEngine": hctx.turbo_engine,
@@ -635,9 +650,12 @@ pub(super) fn apply_quick_video_preset_options(
     }
 
     if latent_upscale && preset != "master_vsr" {
-        if let Some(lu) = &inv.default_latent_upscaler_3d {
-            options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
-        }
+        let lu = inv.default_latent_upscaler_3d.as_deref().ok_or_else(|| {
+            AppError::msg(
+                "未检测到 MiniMax-H3 3D 潜空间放大器权重，请先前往「模型中心」安装或关闭潜空间放大",
+            )
+        })?;
+        options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
     }
 
     if !options.is_empty() {

@@ -9,3 +9,4 @@ pub mod refmod;
 pub mod supervisor;
 pub mod video_exec;
 pub mod workshop;
+pub(crate) mod engine_models;

@@ -46,6 +46,14 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/menus'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
+import {
   BeforeAfterSlider,
   fitMonitorAspectBox,
   MonitorDoubleBufferPlayer,
@@ -62,7 +70,7 @@ import {
   createEmptyShot,
   formatTimecode,
   getActiveShotTake,
-  getNextSlotIndex,
+  getNextSlotIndexForProject,
   getShotTimelineDuration,
   getShotTrimBounds,
   MAX_SHOT_DURATION_SEC,
@@ -178,6 +186,8 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const [mode, setMode] = useState<'program' | 'compare' | 'source'>('program')
     const [isPlaying, setIsPlaying] = useState(false)
     const [isVideoLoading, setIsVideoLoading] = useState(false)
+    const [isScrubbingAudio, setIsScrubbingAudio] = useState(false)
+    const [videoDecodeError, setVideoDecodeError] = useState<string | null>(null)
     const [loopEnabled, setLoopEnabled] = useState(true)
     const [muted, setMuted] = useState(false)
     const [volume, setVolume] = useState(1.0)
@@ -190,10 +200,25 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const [fsSliderSec, setFsSliderSec] = useState(0)
     const [busyAction, setBusyAction] = useState(false)
 
-    // Source split popover
+    // Source split popover & destructive overwrite confirmation
     const [splitMenuOpen, setSplitMenuOpen] = useState(false)
     const [equalSplitCount, setEqualSplitCount] = useState(4)
     const [detectingSource, setDetectingSource] = useState(false)
+    const [pendingReplaceConfirm, setPendingReplaceConfirm] = useState<null | {
+      title: string
+      description: string
+      action: () => void | Promise<void>
+    }>(null)
+
+    const panCleanupRef = useRef<(() => void) | null>(null)
+    const lastLoadedShotIdRef = useRef<string | null>(null)
+
+    useEffect(() => {
+      return () => {
+        panCleanupRef.current?.()
+        panCleanupRef.current = null
+      }
+    }, [])
 
     const isPlayingRef = useRef(isPlaying)
     isPlayingRef.current = isPlaying
@@ -284,12 +309,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       return { map, list, total: Math.max(0.1, acc) }
     }, [project?.shots])
 
-    const activeVideoUrl = activeTake ? buildMediaUrl(activeTake.relPath) : ''
+    const activeVideoUrl = activeTake
+      ? buildVideoPreviewUrl(activeTake.relPath, activeTake.width, activeTake.height)
+      : ''
     const isSourceFallback = Boolean(
       !activeVideoUrl && sourceClip && (shot?.mode === 'v2v' || shot?.mode === 'rv2v' || shot?.dubMode)
     )
     const programVideoUrl =
-      activeVideoUrl || (isSourceFallback && sourceClip ? buildMediaUrl(sourceClip.relPath) : '')
+      activeVideoUrl ||
+      (isSourceFallback && sourceClip
+        ? buildVideoPreviewUrl(sourceClip.relPath, sourceClip.width, sourceClip.height)
+        : '')
     const programBaseOffset = isSourceFallback
       ? Math.max(0, Number(shot?.sourceStartSec ?? 0))
       : activeTake
@@ -308,7 +338,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       const nextShot = shots[shotIndex + 1] || (loopEnabled ? shots[0] : null)
       if (!nextShot || nextShot.id === shot?.id) return ''
       const nextTake = getActiveShotTake(nextShot)
-      return nextTake ? buildMediaUrl(nextTake.relPath) : ''
+      return nextTake
+        ? buildVideoPreviewUrl(nextTake.relPath, nextTake.width, nextTake.height)
+        : ''
     }, [project, mode, shotIndex, loopEnabled, shot?.id])
 
     const posterUrl = useMemo(() => {
@@ -342,7 +374,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       }
     }, [mode])
 
-    const liveJob = shot ? liveJobs[shot.id] : undefined
+    const liveJob = shot && liveJobs[shot.id]?.projectId === project?.id ? liveJobs[shot.id] : undefined
     const isRendering =
       liveJob &&
       (liveJob.status === 'queued' || liveJob.status === 'in_progress' || liveJob.status === 'saving')
@@ -350,6 +382,8 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     const fps = Math.max(1, project?.canvas.fps || 24)
     const activeShotStart = shot ? shotOffsets.map[shot.id]?.start || 0 : 0
     const activeShotDur = shot ? shotOffsets.map[shot.id]?.duration || getShotTimelineDuration(shot) : 5
+    const activeShotDurRef = useRef(activeShotDur)
+    activeShotDurRef.current = activeShotDur
     const audioTracks = project?.audioTracks || []
     const videoTrackMuted = Boolean(project?.videoTrackMuted)
     const videoTrackVolume = Math.max(0, Math.min(2, project?.videoTrackVolume ?? 1))
@@ -386,6 +420,8 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       },
       [activeShotStart, currentTotalSec, mode, playheadBus, fps, isFullscreen]
     )
+    const emitPlayheadRef = useRef(emitPlayhead)
+    emitPlayheadRef.current = emitPlayhead
 
     // 全屏悬浮进度条按需低频同步（仅全屏时触发）
     useEffect(() => {
@@ -429,12 +465,13 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       emitPlayhead
     ])
 
-    // 零重渲染多轨音频同步引擎
+    // 零重渲染多轨音频同步引擎（视频缓冲或标尺拖拽期间自动挂起音频，避免时间冻结导致音频反复重定位卡顿）
     const getLiveGlobalSec = useCallback(() => playheadBus.get().globalMovieSec, [playheadBus])
     useTimelineAudioEngine({
       tracks: audioTracks,
       isPlaying,
       active: mode === 'program',
+      suspended: isVideoLoading || isScrubbingAudio,
       globalSec: 0,
       getGlobalSec: getLiveGlobalSec,
       playbackRate,
@@ -510,21 +547,46 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       [getSlotVideoEl, applyMediaProps]
     )
 
-    // 切换分镜或成片 URL 时驱动 A/B 乒乓槽无缝加载
+    const isProgramMode = mode === 'program'
+
+    // 切换分镜、成片 URL 或返回画面预览时驱动 A/B 乒乓槽无缝加载
+    // 注意：通过 emitPlayheadRef 解耦，切换全屏、增删/缩放其他分镜绝不重置当前分镜播放进度
     useEffect(() => {
-      const localTarget = pendingSeekLocalRef.current ?? 0
+      const sameShot = Boolean(shot?.id && lastLoadedShotIdRef.current === shot.id)
+      lastLoadedShotIdRef.current = shot?.id ?? null
+
+      if (!isProgramMode || !programVideoUrl) {
+        pendingSwapSlotRef.current = null
+        setIsVideoLoading(false)
+        setVideoDecodeError(null)
+        videoRefA.current?.pause()
+        videoRefB.current?.pause()
+        // 卸载双缓冲槽时清空旧 URL 记录，防止下次切到另一镜时旧槽画面闪烁
+        if (slotUrlsRef.current[0] || slotUrlsRef.current[1]) {
+          slotUrlsRef.current = ['', '']
+          setSlotUrls(['', ''])
+        }
+        if (!programVideoUrl && !sameShot) {
+          const localTarget = pendingSeekLocalRef.current ?? 0
+          pendingSeekLocalRef.current = null
+          pendingVideoSeekRef.current = null
+          currentShotTimeRef.current = localTarget
+          emitPlayheadRef.current(localTarget, sourceTimeSecRef.current)
+        }
+        return
+      }
+
+      const localTarget =
+        pendingSeekLocalRef.current !== null
+          ? pendingSeekLocalRef.current
+          : sameShot
+            ? Math.max(0, Math.min(activeShotDurRef.current, currentShotTimeRef.current))
+            : 0
       pendingSeekLocalRef.current = null
       pendingVideoSeekRef.current = null
       currentShotTimeRef.current = localTarget
-      emitPlayhead(localTarget, sourceTimeSecRef.current)
-
-      if (!programVideoUrl) {
-        pendingSwapSlotRef.current = null
-        setIsVideoLoading(false)
-        videoRefA.current?.pause()
-        videoRefB.current?.pause()
-        return
-      }
+      setVideoDecodeError(null)
+      emitPlayheadRef.current(localTarget, sourceTimeSecRef.current)
 
       const wantTime = programBaseOffset + localTarget
       const curSlot = activeSlotRef.current
@@ -566,7 +628,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
         return
       }
 
-      // 情况 3：全新 URL -> 装入备槽等待首帧就绪后自动翻面
+      // 情况 3：全新 URL -> 若当前激活槽为空直接装载到当前槽，否则装入备槽等待首帧就绪后自动翻面
+      if (!urls[curSlot]) {
+        pendingSwapSeekSecRef.current = wantTime
+        pendingSwapSlotRef.current = curSlot
+        setIsVideoLoading(true)
+        const nextUrls: [string, string] = [urls[0], urls[1]]
+        nextUrls[curSlot] = programVideoUrl
+        slotUrlsRef.current = nextUrls
+        setSlotUrls(nextUrls)
+        return
+      }
       pendingSwapSeekSecRef.current = wantTime
       pendingSwapSlotRef.current = otherSlot
       setIsVideoLoading(true)
@@ -574,7 +646,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       nextUrls[otherSlot] = programVideoUrl
       slotUrlsRef.current = nextUrls
       setSlotUrls(nextUrls)
-    }, [shot?.id, programVideoUrl, programBaseOffset, emitPlayhead, getSlotVideoEl, commitSwapToSlot])
+    }, [shot?.id, programVideoUrl, programBaseOffset, isProgramMode, getSlotVideoEl, commitSwapToSlot])
 
     // 空闲时将下一镜静默预载至备槽
     useEffect(() => {
@@ -645,6 +717,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           if (v && programVideoUrl && !v.paused) {
             const rawLocal = (v.currentTime || 0) - programBaseOffset
             const local = Math.max(0, Math.min(activeShotDur, rawLocal))
+            if (rawLocal < activeShotDur - 0.1) {
+              outPointCutoffGuardRef.current = null
+            }
             currentShotTimeRef.current = local
             emitPlayhead(local, sourceTimeSecRef.current)
             if (
@@ -735,6 +810,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
 
     const seekGlobal = useCallback(
       (globalSec: number, isScrubbing = false) => {
+        if (isScrubbing) {
+          setIsScrubbingAudio(true)
+        }
         if (mode === 'source') {
           const clamped = Math.max(0, Math.min(sourceClip?.durationSec || 5, globalSec))
           sourceTimeSecRef.current = clamped
@@ -781,6 +859,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     )
 
     const endScrub = useCallback(() => {
+      setIsScrubbingAudio(false)
       if (mode === 'source') {
         flushPendingVideoSeek(sourceVideoRef.current, true)
       } else {
@@ -961,38 +1040,47 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
           y: Math.max(-limitY, Math.min(limitY, origY + (ev.clientY - startY)))
         })
       }
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onUp)
         setPanningStage(false)
+        if (panCleanupRef.current === cleanup) panCleanupRef.current = null
       }
+      const onUp = () => cleanup()
+      panCleanupRef.current?.()
+      panCleanupRef.current = cleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onUp)
     }
 
+    const isShotPlayable = (s: (typeof project.shots)[number]) =>
+      Boolean(getActiveShotTake(s)) ||
+      Boolean(sourceClip && (s.mode === 'v2v' || s.mode === 'rv2v' || s.dubMode))
+
     const handleProgramEnded = () => {
-      outPointCutoffGuardRef.current = null
       const activeEl = getActiveVideoEl()
-      const nextPlayable = project.shots
-        .slice(shotIndex + 1)
-        .find((s) => Boolean(getActiveShotTake(s)) || (sourceClip && (s.mode === 'v2v' || s.mode === 'rv2v')))
+      const nextPlayable = project.shots.slice(shotIndex + 1).find(isShotPlayable)
       if (nextPlayable) {
+        outPointCutoffGuardRef.current = null
         pendingSeekLocalRef.current = 0
         wantAutoPlayNextRef.current = true
         setActiveShotId(nextPlayable.id)
       } else if (loopEnabled) {
-        const firstPlayable = project.shots.find(
-          (s) => Boolean(getActiveShotTake(s)) || (sourceClip && (s.mode === 'v2v' || s.mode === 'rv2v'))
-        )
+        const firstPlayable = project.shots.find(isShotPlayable)
         if (firstPlayable && firstPlayable.id !== shot.id) {
+          outPointCutoffGuardRef.current = null
           pendingSeekLocalRef.current = 0
           wantAutoPlayNextRef.current = true
           setActiveShotId(firstPlayable.id)
         } else if (activeEl) {
+          // 保留 outPointCutoffGuardRef 直到 seeked / rawLocal 回落后自动复位，防止循环边界连续触发多次 seek
           activeEl.currentTime = programBaseOffset
           void activeEl.play().catch(() => {})
         }
       } else {
+        outPointCutoffGuardRef.current = null
         activeEl?.pause()
         setIsPlaying(false)
       }
@@ -1008,11 +1096,19 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     }
 
     const handleSlotReady = (slot: 0 | 1) => {
+      const el = getSlotVideoEl(slot)
+      const expectedUrl = slotUrlsRef.current[slot]
+      // 防止快速切镜时旧视频元素的缓冲事件误翻面
+      if (!expectedUrl || (el && el.getAttribute('src') !== expectedUrl)) {
+        return
+      }
       if (pendingSwapSlotRef.current === slot) {
+        setVideoDecodeError(null)
         commitSwapToSlot(slot)
         return
       }
       if (slot === activeSlotRef.current && pendingSwapSlotRef.current === null) {
+        setVideoDecodeError(null)
         setIsVideoLoading(false)
       }
     }
@@ -1030,11 +1126,24 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
     }
 
     const handleSlotError = (slot: 0 | 1) => {
+      const failedUrl = slotUrlsRef.current[slot]
+      // 超分/高码率视频浏览器解码失败时自动降级到服务端 compat=1 兼容预览流
+      if (failedUrl && failedUrl.includes('/media?') && !failedUrl.includes('compat=1')) {
+        const compatUrl = `${failedUrl}&compat=1`
+        const nextUrls: [string, string] = [slotUrlsRef.current[0], slotUrlsRef.current[1]]
+        nextUrls[slot] = compatUrl
+        slotUrlsRef.current = nextUrls
+        setSlotUrls(nextUrls)
+        setIsVideoLoading(true)
+        return
+      }
       if (slot === pendingSwapSlotRef.current) {
         pendingSwapSlotRef.current = null
         setIsVideoLoading(false)
+        setVideoDecodeError('当前视频流解码失败，请检查源文件或下载本地查看')
       } else if (slot === activeSlotRef.current) {
         setIsVideoLoading(false)
+        setVideoDecodeError('当前视频流解码失败，请检查源文件或下载本地查看')
       }
     }
 
@@ -1044,6 +1153,9 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       if (!el) return
       const rawLocal = (el.currentTime || 0) - programBaseOffset
       const local = Math.max(0, Math.min(activeShotDur, rawLocal))
+      if (rawLocal < activeShotDur - 0.1) {
+        outPointCutoffGuardRef.current = null
+      }
       currentShotTimeRef.current = local
       emitPlayhead(local, sourceTimeSecRef.current)
       if (
@@ -1078,7 +1190,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                 {
                   id: createAssetId(),
                   kind: 'image',
-                  slotIndex: getNextSlotIndex(p.shared.images, 0),
+                  slotIndex: getNextSlotIndexForProject(p, 'image'),
                   alias: `${shot.title}_截帧`,
                   relPath: res.media.relPath,
                   originalName: res.media.originalName
@@ -1142,7 +1254,7 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
               {
                 id: createAssetId(),
                 kind: 'audio',
-                slotIndex: getNextSlotIndex(p.shared.audios, 0),
+                slotIndex: getNextSlotIndexForProject(p, 'audio'),
                 alias: `${shot.title}_音轨`,
                 relPath: res.media.relPath,
                 originalName: res.media.originalName
@@ -1192,7 +1304,19 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       else pushToast('info', '请先设置首帧、导入源视频或生成样片后再绘制局部蒙版')
     }
 
-    const handleEqualSplitSource = () => {
+    const hasExistingShotWork = project.shots.some(
+      (s) => Boolean(s.prompt.trim()) || s.takes.length > 0 || Boolean(s.startFrame) || Boolean(s.endFrame)
+    )
+
+    const confirmOrRunReplaceShots = (title: string, description: string, action: () => void | Promise<void>) => {
+      if (!hasExistingShotWork) {
+        void action()
+        return
+      }
+      setPendingReplaceConfirm({ title, description, action })
+    }
+
+    const doEqualSplitSource = () => {
       if (!sourceClip) return
       const count = Math.max(2, Math.min(20, equalSplitCount))
       const segDur = sourceClip.durationSec / count
@@ -1210,7 +1334,17 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       pushToast('success', `已将源视频等分为 ${count} 个重绘分镜`)
     }
 
-    const handleSplitSourceAtPlayhead = () => {
+    const handleEqualSplitSource = () => {
+      if (!sourceClip) return
+      setSplitMenuOpen(false)
+      confirmOrRunReplaceShots(
+        `确认等分为 ${Math.max(2, Math.min(20, equalSplitCount))} 个重绘分镜？`,
+        '此操作将替换当前时间轴上的所有分镜，已有提示词和成片关联将被覆盖（可通过 Ctrl+Z 撤回）。',
+        doEqualSplitSource
+      )
+    }
+
+    const doSplitSourceAtPlayhead = () => {
       if (!sourceClip) return
       const cut = Math.max(0.5, Math.min(sourceClip.durationSec - 0.5, sourceTimeSecRef.current))
       const s1 = {
@@ -1236,7 +1370,16 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       pushToast('success', `已在 ${cut.toFixed(1)}s 处拆分为两段重绘分镜`)
     }
 
-    const handleAutoDetectSource = async () => {
+    const handleSplitSourceAtPlayhead = () => {
+      if (!sourceClip) return
+      confirmOrRunReplaceShots(
+        '确认按播放头拆分为 2 个重绘分镜？',
+        '此操作将替换当前时间轴上的所有分镜，已有提示词和成片关联将被覆盖（可通过 Ctrl+Z 撤回）。',
+        doSplitSourceAtPlayhead
+      )
+    }
+
+    const doAutoDetectSource = async () => {
       if (!sourceClip) return
       setDetectingSource(true)
       try {
@@ -1261,6 +1404,15 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
       } finally {
         setDetectingSource(false)
       }
+    }
+
+    const handleAutoDetectSource = () => {
+      if (!sourceClip) return
+      confirmOrRunReplaceShots(
+        '确认智能识别切点并重排分镜？',
+        '识别完成后将替换当前时间轴上的所有分镜，已有提示词和成片关联将被覆盖（可通过 Ctrl+Z 撤回）。',
+        doAutoDetectSource
+      )
     }
 
     const cycleGuide = () => {
@@ -1724,8 +1876,8 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
             </div>
           ) : mode === 'source' && sourceClip ? (
             /* MODE 2: 源视频监看与拆镜（直角广播画框） */
-            <div className="flex size-full flex-col items-center justify-center gap-2">
-              <div className="flex h-8 shrink-0 flex-wrap items-center justify-center gap-2 px-2">
+            <div className="flex size-full flex-col items-center justify-center gap-2 overflow-hidden py-1.5">
+              <div className="flex min-h-8 shrink-0 flex-wrap items-center justify-center gap-1.5 px-2">
                 <Badge variant="secondary" className="font-mono text-xs">
                   源片 · {sourceClip.width}×{sourceClip.height} ·{' '}
                   <span ref={sourceTimecodeRef}>
@@ -1864,7 +2016,11 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
                   }}
                   onSlotSeeked={(slot) => {
                     if (activeSlotRef.current === slot) {
-                      flushPendingVideoSeek(slot === 0 ? videoRefA.current : videoRefB.current, false)
+                      const el = slot === 0 ? videoRefA.current : videoRefB.current
+                      if (el && (el.currentTime || 0) - programBaseOffset < activeShotDur - 0.1) {
+                        outPointCutoffGuardRef.current = null
+                      }
+                      flushPendingVideoSeek(el, false)
                     }
                   }}
                   onSlotWaiting={handleSlotWaiting}
@@ -2000,6 +2156,20 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
             </button>
           )}
 
+          {/* 视频解码错误提示条 */}
+          {videoDecodeError && mode === 'program' && programVideoUrl && (
+            <div className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-amber-500/40 bg-[var(--studio-surface)]/95 px-4 py-1.5 text-xs font-medium text-amber-700 shadow-xl backdrop-blur-md dark:text-amber-300">
+              <span>{videoDecodeError}</span>
+              <button
+                type="button"
+                onClick={() => setVideoDecodeError(null)}
+                className="text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {/* 非阻塞悬浮实时渲染 HUD */}
           {isRendering && (
             <div className="absolute right-3.5 top-3.5 z-30 flex w-76 items-center gap-3 rounded-2xl border border-blue-500/35 bg-black/85 p-2.5 text-white shadow-2xl backdrop-blur-md">
@@ -2037,6 +2207,35 @@ export const DirectorMonitorStage = forwardRef<DirectorMonitorHandle, Props>(
             </div>
           )}
         </div>
+
+        <Dialog
+          open={Boolean(pendingReplaceConfirm)}
+          onOpenChange={(v) => {
+            if (!v) setPendingReplaceConfirm(null)
+          }}
+        >
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>{pendingReplaceConfirm?.title}</DialogTitle>
+              <DialogDescription>{pendingReplaceConfirm?.description}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="secondary" onClick={() => setPendingReplaceConfirm(null)}>
+                取消
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  const act = pendingReplaceConfirm?.action
+                  setPendingReplaceConfirm(null)
+                  if (act) void act()
+                }}
+              >
+                确认覆盖拆分
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </section>
     )
   }

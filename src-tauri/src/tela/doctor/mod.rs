@@ -11,8 +11,8 @@ use crate::process::silent_tokio_cmd;
 
 mod inventory;
 pub use inventory::{
-    is_special_non_style_lora, pick_best_image_model, resolve_image_model, scan_model_inventory,
-    validate_upscaler_ready, ModelInventory,
+    is_special_non_style_lora, pick_best_image_model, resolve_image_model,
+    resolve_image_model_strict, scan_model_inventory, validate_upscaler_ready, ModelInventory,
 };
 
 /// 进程级硬件体检缓存：页面刷新时复用已探测的显卡/驱动/内存基线，仅实时重扫模型清单（~2ms）

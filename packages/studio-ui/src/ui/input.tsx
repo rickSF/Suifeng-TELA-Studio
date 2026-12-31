@@ -42,10 +42,19 @@ const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
   ) => {
     const [height, setHeight] = React.useState(defaultHeight)
     const [dragging, setDragging] = React.useState(false)
+    const resizeCleanupRef = React.useRef<(() => void) | null>(null)
+
+    React.useEffect(() => {
+      return () => {
+        resizeCleanupRef.current?.()
+        resizeCleanupRef.current = null
+      }
+    }, [])
 
     const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0) return
       e.preventDefault()
+      resizeCleanupRef.current?.()
       const startY = e.clientY
       const startH = height
       setDragging(true)
@@ -59,8 +68,10 @@ const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
+        if (resizeCleanupRef.current === onUp) resizeCleanupRef.current = null
       }
 
+      resizeCleanupRef.current = onUp
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)

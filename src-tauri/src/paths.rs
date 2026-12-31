@@ -1,10 +1,162 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
-use std::fs;
-use std::path::{Path, PathBuf};
+mod model_library;
+pub(crate) use model_library::{configured_root, model_roots, resolve_model_file, shared_model_root, visit_model_files};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+
+/// 原子落盘写入：先写入同目录唯一临时文件并 `sync_all`，再原子 rename，防止并发覆盖或半写损坏
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> AppResult<()> {
+    atomic_write_bytes_inner(path, data, false)
+}
+
+pub fn atomic_write_string(path: &Path, content: &str) -> AppResult<()> {
+    atomic_write_bytes_inner(path, content.as_bytes(), false)
+}
+
+/// 原子落盘写入敏感文件（Unix 下在 rename 前即设为 `0o600` 权限）
+pub fn atomic_write_string_private(path: &Path, content: &str) -> AppResult<()> {
+    atomic_write_bytes_inner(path, content.as_bytes(), true)
+}
+
+fn atomic_write_bytes_inner(path: &Path, data: &[u8], private_mode: bool) -> AppResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::msg("无效目标写入路径"))?;
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let uid = &Uuid::new_v4().simple().to_string()[..10];
+    let tmp = parent.join(format!(".{fname}.{uid}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::from(e));
+    }
+
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = private_mode;
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::from(e));
+    }
+    Ok(())
+}
+
+/// 校验路径（或其最深已存在祖先）经 canonicalize 后仍严格位于 `allowed_root` 之内，阻断 `..` 与符号链接逃逸
+pub fn verify_path_within_dir(target: &Path, allowed_root: &Path) -> AppResult<()> {
+    if target.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(AppError::msg("禁止在目标路径中使用上级目录穿越 (..)"));
+    }
+
+    let root_canon = allowed_root
+        .canonicalize()
+        .map_err(|_| AppError::msg("受控根目录不存在或不可访问"))?;
+
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        let canon = target
+            .canonicalize()
+            .map_err(|_| AppError::msg("目标符号链接无效或越权"))?;
+        if !canon.starts_with(&root_canon) {
+            return Err(AppError::msg("禁止访问受控目录之外的符号链接路径"));
+        }
+        let _ = meta;
+        return Ok(());
+    }
+
+    let mut cur = target.parent();
+    while let Some(anc) = cur {
+        // 使用 symlink_metadata 而非 exists()，防止跨过指向外部的悬空符号链接目录
+        if fs::symlink_metadata(anc).is_ok() {
+            let anc_canon = anc
+                .canonicalize()
+                .map_err(|_| AppError::msg("路径祖先不可访问或包含无效符号链接"))?;
+            if !anc_canon.starts_with(&root_canon) {
+                return Err(AppError::msg("禁止访问受控目录之外的路径"));
+            }
+            return Ok(());
+        }
+        cur = anc.parent();
+    }
+    Err(AppError::msg("无效目标路径"))
+}
+
+fn sanitize_rel_components(rel: &str) -> AppResult<(String, PathBuf)> {
+    let raw = rel.trim();
+    if raw.is_empty() || raw.contains('\0') || raw.contains(':') {
+        return Err(AppError::msg("非法文件路径"));
+    }
+    let cleaned = raw.replace('\\', "/");
+    if cleaned.starts_with('/') {
+        return Err(AppError::msg("非法文件路径"));
+    }
+    let mut norm_parts: Vec<String> = Vec::new();
+    let mut rel_buf = PathBuf::new();
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.contains('\0') {
+                    return Err(AppError::msg("非法文件路径"));
+                }
+                norm_parts.push(s.to_string());
+                rel_buf.push(seg);
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::msg("非法文件路径"));
+            }
+        }
+    }
+    if norm_parts.is_empty() {
+        return Err(AppError::msg("非法文件路径"));
+    }
+    Ok((norm_parts.join("/"), rel_buf))
+}
+
+#[cfg(windows)]
+fn strip_win_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_win_verbatim_prefix(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,7 +427,6 @@ impl AppPaths {
     pub fn ensure_dirs(&self) -> AppResult<()> {
         for dir in [
             &self.root_dir,
-            &self.models_dir,
             &self.projects_dir,
             &self.outputs_dir,
             &self.data_dir,
@@ -285,6 +436,14 @@ impl AppPaths {
             &self.logs_dir,
         ] {
             fs::create_dir_all(dir)?;
+        }
+        // Legacy shared roots are read-only. Only bootstrap private portable storage.
+        if self.models_dir != self.root_dir.join("models") || self.models_dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.models_dir)?;
+        if self.models_dir.canonicalize()? != self.root_dir.canonicalize()?.join("models") {
+            return Ok(());
         }
         for sub in [
             "diffusion_models",
@@ -326,11 +485,8 @@ impl AppPaths {
     }
 
     pub fn save_config(&self, cfg: &AppConfig) -> AppResult<()> {
-        fs::create_dir_all(&self.data_dir)?;
         let text = serde_json::to_string_pretty(cfg)?;
-        let tmp = self.config_path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.config_path)?;
+        atomic_write_string(&self.config_path, &text)?;
         Ok(())
     }
 
@@ -358,13 +514,10 @@ impl AppPaths {
             ("TELA_OFFLINE".to_string(), "1".to_string()),
         ];
 
-        let comfy_dir = cfg
-            .comfyui_models_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && Path::new(s).exists())
-            .unwrap_or("off");
-        envs.push(("COMFYUI_MODELS".to_string(), comfy_dir.to_string()));
+        let comfy_dir = configured_root(self, cfg)
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "off".to_string());
+        envs.push(("COMFYUI_MODELS".to_string(), comfy_dir));
 
         if let Some(key) = api_key {
             if !key.is_empty() {
@@ -435,18 +588,143 @@ impl AppPaths {
         }
     }
 
-    /// 校验并解析项目内相对路径，防止路径穿越
+    /// 校验并解析项目内相对路径，防止路径穿越与符号链接逃逸
     pub fn resolve_safe_rel_path(&self, rel: &str) -> AppResult<PathBuf> {
-        let cleaned = rel.trim().replace('\\', "/");
-        if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains("..") || cleaned.contains(':') {
-            return Err(AppError::msg("非法文件路径"));
+        let (_norm, rel_buf) = sanitize_rel_components(rel)?;
+        let target = self.root_dir.join(&rel_buf);
+        verify_path_within_dir(&target, &self.root_dir)?;
+        Ok(target)
+    }
+
+    /// 校验相对路径位于指定受控子目录前缀内，且 canonicalize 后未通过符号链接逃逸该子目录
+    pub fn resolve_safe_rel_path_in(&self, rel: &str, allowed_prefixes: &[&str]) -> AppResult<PathBuf> {
+        let (norm, rel_buf) = sanitize_rel_components(rel)?;
+        let matched = allowed_prefixes
+            .iter()
+            .find(|prefix| norm.starts_with(**prefix))
+            .ok_or_else(|| AppError::msg("路径不在允许访问的受控目录内"))?;
+        let target = self.root_dir.join(&rel_buf);
+        let sub_root = self.root_dir.join(matched.trim_end_matches('/'));
+        if sub_root.exists() {
+            verify_path_within_dir(&target, &sub_root)?;
+        } else {
+            verify_path_within_dir(&target, &self.root_dir)?;
         }
-        let target = self.root_dir.join(&cleaned);
+        Ok(target)
+    }
+
+    /// 校验 WebUI / MCP 远程输入文件路径：仅允许读取 `data/uploads/`、`projects/`、`outputs/` 内的真实文件，
+    /// 严禁读取系统文件、`data/config.json`、`data/web_*` 或通过符号链接逃逸受控目录。
+    pub fn resolve_server_input_path(&self, raw: &str) -> AppResult<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::msg("输入文件路径不能为空"));
+        }
+
+        let allowed_roots = [
+            self.uploads_dir(),
+            self.projects_dir.clone(),
+            self.outputs_dir.clone(),
+        ];
+
+        let candidate = Path::new(trimmed);
+        let target = if candidate.is_absolute() {
+            let canon = candidate
+                .canonicalize()
+                .map_err(|_| AppError::msg("目标文件不存在或不可访问"))?;
+            if !canon.is_file() {
+                return Err(AppError::msg("目标路径不是有效文件"));
+            }
+            let in_allowed = allowed_roots.iter().any(|root| {
+                root.canonicalize()
+                    .map(|rc| canon.starts_with(&rc))
+                    .unwrap_or(false)
+            });
+            if !in_allowed {
+                return Err(AppError::msg(
+                    "无权访问受控目录之外的服务器路径（仅允许 data/uploads、projects、outputs 内文件）",
+                ));
+            }
+            strip_win_verbatim_prefix(&canon)
+        } else {
+            let abs = self.resolve_safe_rel_path_in(
+                trimmed,
+                &["data/uploads/", "projects/", "outputs/"],
+            )?;
+            if !abs.is_file() {
+                return Err(AppError::msg("目标文件不存在"));
+            }
+            abs
+        };
+
+        Ok(target)
+    }
+
+    /// 校验 WebUI / MCP 导出输出文件路径：仅允许写入 `outputs/` 目录内，阻止覆盖敏感文件或 FFmpeg 参数注入
+    pub fn resolve_server_output_path(&self, raw: &str) -> AppResult<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::msg("导出路径不能为空"));
+        }
+        if trimmed.starts_with('-') {
+            return Err(AppError::msg("导出路径不能以 '-' 开头"));
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("file:")
+            || low.starts_with("concat:")
+            || low.starts_with("pipe:")
+        {
+            return Err(AppError::msg("非法导出协议路径"));
+        }
+
+        fs::create_dir_all(&self.outputs_dir)?;
+        let candidate = Path::new(trimmed);
+        let target = if candidate.is_absolute() {
+            if candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(AppError::msg("导出绝对路径禁止包含上级目录穿越 (..)"));
+            }
+            if let Ok(meta) = fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::msg("禁止向符号链接路径导出文件"));
+                }
+            }
+            verify_path_within_dir(candidate, &self.outputs_dir)?;
+            candidate.to_path_buf()
+        } else {
+            let (norm, rel_buf) = sanitize_rel_components(trimmed)?;
+            let sub = if let Some(rest) = norm.strip_prefix("outputs/") {
+                if rest.is_empty() {
+                    return Err(AppError::msg("导出文件名不能为空"));
+                }
+                PathBuf::from(rest)
+            } else {
+                rel_buf
+            };
+            let dest = self.outputs_dir.join(sub);
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::msg("禁止向符号链接路径导出文件"));
+                }
+            }
+            verify_path_within_dir(&dest, &self.outputs_dir)?;
+            dest
+        };
         Ok(target)
     }
 
     pub fn to_rel_path(&self, abs: &Path) -> Option<String> {
-        abs.strip_prefix(&self.root_dir)
+        if let Ok(rel) = abs.strip_prefix(&self.root_dir) {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+        let root_canon = self.root_dir.canonicalize().ok()?;
+        let abs_canon = abs.canonicalize().ok()?;
+        abs_canon
+            .strip_prefix(&root_canon)
             .ok()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
     }
@@ -578,4 +856,151 @@ fn resolve_ffmpeg_binaries(root_dir: &Path) -> (PathBuf, PathBuf) {
     }
 
     (p_ff, p_fp)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_root_is_not_bootstrapped_or_edited() {
+        let mut paths = make_test_paths("private_cards");
+        let work = paths.root_dir.clone();
+        let models = paths.models_dir.clone();
+        paths.ensure_dirs().unwrap();
+        assert!(crate::tela::refmod::writable_refmods(&paths).is_ok());
+        paths.models_dir = work.join("external-library");
+        fs::create_dir(&paths.models_dir).unwrap();
+        paths.ensure_dirs().unwrap();
+        assert!(crate::tela::refmod::writable_refmods(&paths).is_err());
+        assert!(!paths.models_dir.join("refmods").exists());
+        paths.models_dir = models;
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    pub(crate) fn make_test_paths(tag: &str) -> AppPaths {
+        let tmp = std::env::temp_dir().join(format!(
+            "tela_paths_test_{}_{}",
+            tag,
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let data_dir = tmp.join("data");
+        let paths = AppPaths {
+            portable: true,
+            root_dir: tmp.clone(),
+            models_dir: tmp.join("models"),
+            projects_dir: tmp.join("projects"),
+            outputs_dir: tmp.join("outputs"),
+            cache_dir: data_dir.join("cache"),
+            spill_dir: data_dir.join("spill"),
+            live_preview_dir: data_dir.join("live_preview"),
+            logs_dir: data_dir.join("logs"),
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            tela_runtime_dir: tmp.join("runtime/tela"),
+            tela_bin: tmp.join("runtime/tela/bin/tela"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        };
+        paths.ensure_dirs().unwrap();
+        fs::create_dir_all(paths.uploads_dir()).unwrap();
+        paths
+    }
+
+    #[test]
+    fn test_resolve_safe_rel_path_blocks_traversal_and_allows_double_dots_in_filename() {
+        let paths = make_test_paths("rel");
+        assert!(paths.resolve_safe_rel_path("../secret.txt").is_err());
+        assert!(paths.resolve_safe_rel_path("projects/../../etc/passwd").is_err());
+        assert!(paths.resolve_safe_rel_path("/etc/passwd").is_err());
+        assert!(paths.resolve_safe_rel_path("C:\\Windows\\win.ini").is_err());
+        assert!(paths.resolve_safe_rel_path("projects/p1/a\0b.png").is_err());
+
+        // 文件名自身包含连续点号（非 `..` 路径段）应合法放行
+        let ok = paths.resolve_safe_rel_path("projects/p1/shot..01.mp4").unwrap();
+        assert!(ok.ends_with(Path::new("projects").join("p1").join("shot..01.mp4")));
+
+        let _ = fs::remove_dir_all(&paths.root_dir);
+    }
+
+    #[test]
+    fn test_server_input_and_output_path_restrictions() {
+        let paths = make_test_paths("srv_io");
+        fs::write(&paths.config_path, "{}").unwrap();
+        let web_sess = paths.data_dir.join("web_sessions.json");
+        fs::write(&web_sess, "{}").unwrap();
+        let up_file = paths.uploads_dir().join("u1.png");
+        fs::write(&up_file, b"png").unwrap();
+        let out_file = paths.outputs_dir.join("clip.mp4");
+        fs::write(&out_file, b"mp4").unwrap();
+
+        // 允许 uploads / outputs 内文件
+        assert!(paths.resolve_server_input_path(&up_file.to_string_lossy()).is_ok());
+        assert!(paths.resolve_server_input_path("data/uploads/u1.png").is_ok());
+        assert!(paths.resolve_server_input_path("outputs/clip.mp4").is_ok());
+
+        // 严禁读取 data/config.json、data/web_* 及外部路径
+        assert!(paths.resolve_server_input_path("data/config.json").is_err());
+        assert!(paths.resolve_server_input_path(&paths.config_path.to_string_lossy()).is_err());
+        assert!(paths.resolve_server_input_path(&web_sess.to_string_lossy()).is_err());
+
+        // 导出路径仅限 outputs/
+        assert!(paths.resolve_server_output_path("movie.mp4").is_ok());
+        assert!(paths.resolve_server_output_path("outputs/sub/movie.mp4").is_ok());
+        assert!(paths
+            .resolve_server_output_path(&paths.outputs_dir.join("final.mp4").to_string_lossy())
+            .is_ok());
+        assert!(paths
+            .resolve_server_output_path(&paths.config_path.to_string_lossy())
+            .is_err());
+        assert!(paths.resolve_server_output_path("../escape.mp4").is_err());
+        // 绝对路径中借不存在子目录夹带 `..` 逃逸 outputs/ 必须被阻断
+        let abs_dotdot_escape = paths
+            .outputs_dir
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("data")
+            .join("pwn.zip");
+        assert!(paths
+            .resolve_server_output_path(&abs_dotdot_escape.to_string_lossy())
+            .is_err());
+        assert!(verify_path_within_dir(&abs_dotdot_escape, &paths.outputs_dir).is_err());
+        assert!(paths.resolve_server_output_path("-f").is_err());
+        assert!(paths.resolve_server_output_path("http://127.0.0.1/x").is_err());
+
+        let _ = fs::remove_dir_all(&paths.root_dir);
+    }
+
+    #[test]
+    fn test_resolve_safe_rel_path_rejects_symlink_escape() {
+        let paths = make_test_paths("symlink");
+        let outside = std::env::temp_dir().join(format!(
+            "tela_outside_{}.txt",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        fs::write(&outside, b"secret").unwrap();
+        let link_path = paths.outputs_dir.join("escape_link.txt");
+
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&outside, &link_path).is_ok();
+
+        if created {
+            assert!(paths.resolve_safe_rel_path("outputs/escape_link.txt").is_err());
+            assert!(paths
+                .resolve_safe_rel_path_in("outputs/escape_link.txt", &["outputs/"])
+                .is_err());
+            assert!(paths
+                .resolve_server_input_path(&link_path.to_string_lossy())
+                .is_err());
+            assert!(paths
+                .resolve_server_output_path(&link_path.to_string_lossy())
+                .is_err());
+        }
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&paths.root_dir);
+    }
 }

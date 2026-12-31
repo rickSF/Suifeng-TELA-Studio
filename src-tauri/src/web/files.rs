@@ -1,6 +1,7 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! WebUI 文件流式上传落盘（零 base64）与受控目录附件下载接口
 
-use std::path::Path as StdPath;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -15,8 +16,25 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::mcp::access::constant_time_eq_secret;
 use crate::web::auth::{is_web_authorized, unauthorized_response};
 use crate::web::WebServerState;
+
+fn max_upload_bytes() -> u64 {
+    const DEFAULT_MB: u64 = 2048; // 默认单次请求上限 2 GiB
+    let mb = std::env::var("TELA_WEB_MAX_UPLOAD_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MB);
+    mb.saturating_mul(1024 * 1024)
+}
+
+async fn cleanup_partial_uploads(files: &[PathBuf]) {
+    for p in files {
+        let _ = tokio::fs::remove_file(p).await;
+    }
+}
 
 /// 流式接收浏览器（或 MCP 客户端）上传文件并直接落盘到 `data/uploads/`，返回服务端路径供后续导入命令复用
 pub(super) async fn handle_upload(
@@ -27,11 +45,28 @@ pub(super) async fn handle_upload(
     if !is_web_authorized(&state, &headers, true).await {
         return unauthorized_response();
     }
+    let limit_bytes = max_upload_bytes();
+    let mut total_written: u64 = 0;
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut sizes = Vec::new();
     let mut saved_paths: Vec<String> = Vec::new();
     let mut saved_rel_paths: Vec<String> = Vec::new();
     let _ = tokio::fs::create_dir_all(&state.uploads_dir).await;
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                cleanup_partial_uploads(&created_files).await;
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("上传请求流中断或格式错误: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+
         let orig_name = field
             .file_name()
             .map(sanitize_filename)
@@ -40,9 +75,10 @@ pub(super) async fn handle_upload(
         let uid = &Uuid::new_v4().simple().to_string()[..10];
         let dest = state.uploads_dir.join(format!("{uid}_{orig_name}"));
 
-        let mut file = match File::create(&dest).await {
+        let mut file = match File::options().write(true).create_new(true).open(&dest).await {
             Ok(f) => f,
             Err(e) => {
+                cleanup_partial_uploads(&created_files).await;
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": format!("创建上传临时文件失败: {e}") })),
@@ -50,25 +86,56 @@ pub(super) async fn handle_upload(
                     .into_response();
             }
         };
+        created_files.push(dest.clone());
+        let start = total_written;
 
-        while let Ok(Some(chunk)) = field.chunk().await {
-            if let Err(e) = file.write_all(&chunk).await {
-                let _ = tokio::fs::remove_file(&dest).await;
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("写入上传文件失败: {e}") })),
-                )
-                    .into_response();
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total_written = total_written.saturating_add(chunk.len() as u64);
+                    if total_written > limit_bytes {
+                        drop(file);
+                        cleanup_partial_uploads(&created_files).await;
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(json!({
+                                "error": format!("上传文件体积超过上限（{} MB）", limit_bytes / (1024 * 1024))
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        drop(file);
+                        cleanup_partial_uploads(&created_files).await;
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": format!("写入上传文件失败: {e}") })),
+                        )
+                            .into_response();
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    cleanup_partial_uploads(&created_files).await;
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": format!("读取上传数据流中断: {e}") })),
+                    )
+                        .into_response();
+                }
             }
         }
         if let Err(e) = file.flush().await {
-            let _ = tokio::fs::remove_file(&dest).await;
+            drop(file);
+            cleanup_partial_uploads(&created_files).await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("刷新上传文件失败: {e}") })),
             )
                 .into_response();
         }
+        sizes.push(total_written - start);
         saved_paths.push(dest.to_string_lossy().to_string());
         if let Some(rel) = state.app.paths.to_rel_path(&dest) {
             saved_rel_paths.push(rel);
@@ -77,7 +144,7 @@ pub(super) async fn handle_upload(
 
     (
         StatusCode::OK,
-        Json(json!({ "paths": saved_paths, "relPaths": saved_rel_paths })),
+        Json(json!({ "paths": saved_paths, "relPaths": saved_rel_paths, "sizes": sizes })),
     )
         .into_response()
 }
@@ -111,7 +178,7 @@ pub(super) async fn handle_download(
     State(state): State<Arc<WebServerState>>,
     Query(q): Query<DownloadQuery>,
 ) -> Response {
-    if q.token != state.media_token {
+    if !constant_time_eq_secret(&q.token, &state.media_token) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -122,34 +189,46 @@ pub(super) async fn handle_download(
 
     let candidate = StdPath::new(raw);
     let full_path = if candidate.is_absolute() {
-        match (
-            candidate.canonicalize(),
-            state.app.paths.root_dir.canonicalize(),
-        ) {
-            (Ok(canon), Ok(root_canon)) if canon.starts_with(&root_canon) => {
-                let rel = canon
-                    .strip_prefix(&root_canon)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                if !rel.starts_with("outputs/") && !rel.starts_with("projects/") {
-                    return (StatusCode::FORBIDDEN, "forbidden path").into_response();
-                }
-                canon
-            }
-            _ => return (StatusCode::FORBIDDEN, "forbidden path").into_response(),
-        }
-    } else {
-        let norm = raw.replace('\\', "/");
-        if (!norm.starts_with("outputs/") && !norm.starts_with("projects/"))
-            || norm.contains("..")
-            || norm.contains(':')
-        {
+        let Ok(canon) = candidate.canonicalize() else {
+            return (StatusCode::FORBIDDEN, "forbidden path").into_response();
+        };
+        let in_outputs = state
+            .app
+            .paths
+            .outputs_dir
+            .canonicalize()
+            .map(|c| canon.starts_with(&c))
+            .unwrap_or(false);
+        let in_projects = state
+            .app
+            .paths
+            .projects_dir
+            .canonicalize()
+            .map(|c| canon.starts_with(&c))
+            .unwrap_or(false);
+        if !in_outputs && !in_projects {
             return (StatusCode::FORBIDDEN, "forbidden path").into_response();
         }
-        state.app.paths.root_dir.join(&norm)
+        canon
+    } else {
+        match state
+            .app
+            .paths
+            .resolve_safe_rel_path_in(raw, &["outputs/", "projects/"])
+        {
+            Ok(p) => p,
+            Err(_) => return (StatusCode::FORBIDDEN, "forbidden path").into_response(),
+        }
     };
 
+    let Ok(full_path) = full_path.canonicalize() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !state.app.paths.root_dir.canonicalize().is_ok_and(|root|
+        full_path.starts_with(root.join("outputs")) || full_path.starts_with(root.join("projects"))
+    ) {
+        return (StatusCode::FORBIDDEN, "forbidden path").into_response();
+    }
     let file = match File::open(&full_path).await {
         Ok(f) => f,
         Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),

@@ -6,7 +6,7 @@
  * 完整支持浏览器刷新保持当前页、前进/后退与标签页标题同步。
  */
 
-import { isTauriRuntime } from '@/shared/lib/telaBridge'
+import { isNativeHost as isTauriRuntime } from '@/shared/lib/compute'
 import type { HomeSection } from '@/stores/useStudioStore'
 
 export type QuickTabParam = 'video' | 'image' | 'upscale'
@@ -29,8 +29,11 @@ export type StudioRoute =
 const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
   'projects',
   'quick',
+  'professional',
+  'tools',
   'audio',
   'mv',
+  'queue',
   'history',
   'models',
   'settings',
@@ -40,8 +43,11 @@ const HOME_SECTIONS: ReadonlySet<HomeSection> = new Set([
 const SECTION_TITLES: Record<HomeSection, string> = {
   projects: '全部项目',
   quick: '快速创作',
+  professional: '专业创作',
+  tools: '创作工具',
   audio: '配音与字幕',
   mv: 'AI 导演 MV',
+  queue: '任务队列',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -78,7 +84,12 @@ export function parseStudioRoute(): StudioRoute {
   // /projects/:id
   const projMatch = cleanPath.match(/^\/projects\/([^/]+)$/)
   if (projMatch) {
-    const projectId = decodeURIComponent(projMatch[1]).trim()
+    let projectId = ''
+    try {
+      projectId = decodeURIComponent(projMatch[1]).trim()
+    } catch {
+      projectId = projMatch[1].trim()
+    }
     if (projectId) {
       const shotId = params.get('shot')?.trim() || null
       return { viewMode: 'project', projectId, shotId }
@@ -144,6 +155,14 @@ export function updateDocumentTitle(route: StudioRoute, projectTitle?: string | 
   document.title = `${SECTION_TITLES[route.homeSection]} · TELA Studio`
 }
 
+const routeSubscriberStates = new Set<{ lastUrl: string }>()
+
+function syncSubscriberLastUrl(url: string): void {
+  for (const state of routeSubscriberStates) {
+    state.lastUrl = url
+  }
+}
+
 export function syncStudioUrl(
   route: StudioRoute,
   mode: 'push' | 'replace' = 'push',
@@ -152,6 +171,7 @@ export function syncStudioUrl(
   if (typeof window === 'undefined') return
   const target = formatStudioRouteUrl(route)
   updateDocumentTitle(route, projectTitle)
+  syncSubscriberLastUrl(target)
 
   try {
     if (isTauriRuntime()) {
@@ -179,13 +199,27 @@ export function syncStudioUrl(
 
 export function subscribeStudioRoute(onChange: (route: StudioRoute) => void): () => void {
   if (typeof window === 'undefined') return () => {}
+  const state = { lastUrl: formatStudioRouteUrl(parseStudioRoute()) }
+  routeSubscriberStates.add(state)
   const handler = () => {
-    onChange(parseStudioRoute())
+    const next = parseStudioRoute()
+    const nextUrl = formatStudioRouteUrl(next)
+    if (nextUrl === state.lastUrl) return
+    state.lastUrl = nextUrl
+    onChange(next)
+  }
+  if (isTauriRuntime()) {
+    window.addEventListener('hashchange', handler)
+    window.addEventListener('popstate', handler)
+    return () => {
+      routeSubscriberStates.delete(state)
+      window.removeEventListener('hashchange', handler)
+      window.removeEventListener('popstate', handler)
+    }
   }
   window.addEventListener('popstate', handler)
-  window.addEventListener('hashchange', handler)
   return () => {
+    routeSubscriberStates.delete(state)
     window.removeEventListener('popstate', handler)
-    window.removeEventListener('hashchange', handler)
   }
 }

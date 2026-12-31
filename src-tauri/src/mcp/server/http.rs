@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -24,10 +24,14 @@ use crate::mcp::server::rpc::{handle_jsonrpc_message, jsonrpc_err};
 use crate::mcp::tools::{count_tools, is_long_running_tool, list_visible_tools_json, McpContext};
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSONRPC_BATCH_SIZE: usize = 32;
 
 pub fn build_mcp_router(ctx: McpContext) -> Router {
     Router::new()
-        .route("/mcp", any(handle_mcp_http))
+        .route(
+            "/mcp",
+            any(handle_mcp_http).layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 1)),
+        )
         .fallback(handle_not_found)
         .with_state(Arc::new(ctx))
 }
@@ -35,7 +39,10 @@ pub fn build_mcp_router(ctx: McpContext) -> Router {
 /// 云端 WebUI 主端口直接挂载的 `/mcp` 路由（受 `cfg.mcp.enabled` 动态开关与 Bearer Token 保护）
 pub fn build_cloud_mcp_router(ctx: McpContext) -> Router {
     Router::new()
-        .route("/mcp", any(handle_cloud_mcp_http))
+        .route(
+            "/mcp",
+            any(handle_cloud_mcp_http).layer(DefaultBodyLimit::max(MAX_BODY_BYTES + 1)),
+        )
         .with_state(Arc::new(ctx))
 }
 
@@ -204,6 +211,18 @@ async fn handle_mcp_http_inner(
             return json_response(
                 StatusCode::BAD_REQUEST,
                 &jsonrpc_err(Value::Null, -32600, "Invalid Request: empty JSON-RPC batch"),
+                origin.as_deref(),
+                req_proto,
+            );
+        }
+        if batch.len() > MAX_JSONRPC_BATCH_SIZE {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &jsonrpc_err(
+                    Value::Null,
+                    -32600,
+                    &format!("Invalid Request: JSON-RPC batch exceeds limit ({MAX_JSONRPC_BATCH_SIZE})"),
+                ),
                 origin.as_deref(),
                 req_proto,
             );

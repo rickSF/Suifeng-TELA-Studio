@@ -7,9 +7,30 @@
 //! - 二轮串联精修（`--canvas <一轮图> --denoise <d> --size <w2>x<h2)`）
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
+
+const HTTP_IMAGE_GEN_TIMEOUT: Duration = Duration::from_secs(600);
+const HTTP_IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn wait_for_cancel(controller: &RenderController) {
+    loop {
+        if controller.is_cancelled() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn cancelled_image_failure() -> ImagePassFailure {
+    ImagePassFailure {
+        error: AppError::msg("已取消当前生成任务"),
+        execution_path: "serve",
+        cancelled: true,
+    }
+}
 
 use crate::error::{AppError, AppResult};
 use crate::events::AppEventSink;
@@ -123,7 +144,14 @@ pub async fn execute_image_pass(
     shot_id: &str,
     shot_title: &str,
 ) -> Result<ImagePassOutcome, ImagePassFailure> {
-    if force_cli_latent_upscale {
+    let payload = if force_cli_latent_upscale {
+        None
+    } else {
+        crate::tela::client::http_render_body(paths, cfg, body)
+            .map_err(|error| ImagePassFailure {error, execution_path: "serve", cancelled: false})?
+    };
+    let Some(payload) = payload else {
+        let execution_path = if force_cli_latent_upscale { "cli_latent_upscale" } else { "cli_fallback" };
         run_tela_cli_render(
             app,
             paths,
@@ -143,14 +171,18 @@ pub async fn execute_image_pass(
             let cancelled = err.to_string().contains("已取消");
             ImagePassFailure {
                 error: err,
-                execution_path: "cli_latent_upscale",
+                execution_path,
                 cancelled,
             }
         })?;
         return Ok(ImagePassOutcome {
             used_model: selected_model.to_string(),
-            execution_path: "cli_latent_upscale",
+            execution_path,
         });
+    };
+
+    if controller.is_cancelled() {
+        return Err(cancelled_image_failure());
     }
 
     let (port, api_key) = supervisor
@@ -168,27 +200,44 @@ pub async fn execute_image_pass(
         format!("http://127.0.0.1:{port}/v1/images/generations")
     };
 
-    let payload_bytes = serde_json::to_vec(body).map_err(|e| ImagePassFailure {
+    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| ImagePassFailure {
         error: AppError::from(e),
         execution_path: "serve",
         cancelled: false,
     })?;
-    let resp = http
+    let post_fut = http
         .post(&endpoint)
+        .timeout(HTTP_IMAGE_GEN_TIMEOUT)
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json")
         .header("Content-Length", payload_bytes.len().to_string())
         .body(payload_bytes)
-        .send()
-        .await
-        .map_err(|err| ImagePassFailure {
-            error: AppError::msg(format!("连接本地推理引擎失败: {err}")),
-            execution_path: "serve",
-            cancelled: false,
-        })?;
+        .send();
+    let resp = tokio::select! {
+        biased;
+        _ = wait_for_cancel(controller) => {
+            return Err(cancelled_image_failure());
+        }
+        res = post_fut => {
+            res.map_err(|err| ImagePassFailure {
+                error: AppError::msg(format!("连接本地推理引擎失败: {err}")),
+                execution_path: "serve",
+                cancelled: false,
+            })?
+        }
+    };
 
     let st = resp.status();
-    let txt = resp.text().await.unwrap_or_default();
+    let txt = tokio::select! {
+        biased;
+        _ = wait_for_cancel(controller) => {
+            return Err(cancelled_image_failure());
+        }
+        res = resp.text() => res.unwrap_or_default(),
+    };
+    if controller.is_cancelled() {
+        return Err(cancelled_image_failure());
+    }
     let should_cli_fallback = !st.is_success()
         && (is_ledger_gate_bug(&txt)
             || is_vram_oom_error(&txt)
@@ -245,23 +294,28 @@ pub async fn execute_image_pass(
             execution_path: "serve",
             cancelled: false,
         })?;
-    let used_model = val
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| selected_model.to_string());
+    // The engine may echo the absolute --checkpoint. Keep the portable
+    // selection for history and the optional second pass.
+    let used_model = selected_model.to_owned();
 
-    let img_resp = http
+    let fetch_fut = http
         .get(img_url)
+        .timeout(HTTP_IMAGE_FETCH_TIMEOUT)
         .header("Authorization", format!("Bearer {api_key}"))
-        .send()
-        .await
-        .map_err(|e| ImagePassFailure {
-            error: AppError::from(e),
-            execution_path: "serve",
-            cancelled: false,
-        })?;
+        .send();
+    let img_resp = tokio::select! {
+        biased;
+        _ = wait_for_cancel(controller) => {
+            return Err(cancelled_image_failure());
+        }
+        res = fetch_fut => {
+            res.map_err(|e| ImagePassFailure {
+                error: AppError::from(e),
+                execution_path: "serve",
+                cancelled: false,
+            })?
+        }
+    };
     if !img_resp.status().is_success() {
         return Err(ImagePassFailure {
             error: AppError::msg("下载生成图片失败"),
@@ -269,11 +323,22 @@ pub async fn execute_image_pass(
             cancelled: false,
         });
     }
-    let bytes = img_resp.bytes().await.map_err(|e| ImagePassFailure {
-        error: AppError::from(e),
-        execution_path: "serve",
-        cancelled: false,
-    })?;
+    let bytes = tokio::select! {
+        biased;
+        _ = wait_for_cancel(controller) => {
+            return Err(cancelled_image_failure());
+        }
+        res = img_resp.bytes() => {
+            res.map_err(|e| ImagePassFailure {
+                error: AppError::from(e),
+                execution_path: "serve",
+                cancelled: false,
+            })?
+        }
+    };
+    if controller.is_cancelled() {
+        return Err(cancelled_image_failure());
+    }
     let write_res: AppResult<()> = async {
         let mut f = tokio::fs::File::create(out_png).await?;
         f.write_all(&bytes).await?;
@@ -297,6 +362,7 @@ pub async fn execute_image_pass(
 }
 
 /// 构造以 `--canvas <src_png> --denoise <d> --size <w2>x<h2)` 为核心的二次采样请求载荷。
+#[allow(clippy::too_many_arguments)]
 pub fn build_canvas_refine_body(
     model: &str,
     caps: ImageModelCaps,
@@ -325,7 +391,7 @@ pub fn build_canvas_refine_body(
     if caps.is_ideogram {
         body["sampler"] = json!("euler");
     }
-    if let Some(s) = seed.filter(|&x| x > 0) {
+    if let Some(s) = seed.filter(|&x| x >= 0) {
         body["seed"] = json!(s);
     }
     body

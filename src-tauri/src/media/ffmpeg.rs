@@ -342,6 +342,13 @@ pub async fn detect_scenes(
         .output()
         .await?;
 
+    if !out.status.success() {
+        return Err(AppError::msg(format!(
+            "场景切镜检测失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+
     let stderr = String::from_utf8_lossy(&out.stderr);
     let re = Regex::new(r"pts_time:([0-9]+(?:\.[0-9]+)?)").unwrap();
     let mut cuts: Vec<f64> = Vec::new();

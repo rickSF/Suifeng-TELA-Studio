@@ -196,8 +196,6 @@ pub(super) async fn tool_engine_control(ctx: &McpContext, args: &Value) -> AppRe
     Ok(McpToolOutput::json(json!({ "ok": true, "action": action, "engine": st })))
 }
 
-/// 用 FFmpeg 实时生成轻量 JPEG 预览图（单图缩放或视频 2x2 拼图），仅在内存中编码传输给 AI，不持久化任何 base64
-
 pub(super) async fn tool_list_model_packs(ctx: &McpContext) -> AppResult<McpToolOutput> {
     let cfg = ctx.config.read().await.clone();
     let doc = doctor::run_doctor(&ctx.paths, &cfg).await.ok();
@@ -216,6 +214,11 @@ pub(super) async fn tool_list_model_packs(ctx: &McpContext) -> AppResult<McpTool
 
 pub(super) async fn tool_get_config(ctx: &McpContext) -> AppResult<McpToolOutput> {
     let cfg = ctx.config.read().await.clone();
+    let has_plato_key = cfg
+        .plato_key
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     Ok(McpToolOutput::json(json!({
         "comfyuiModelsDir": cfg.comfyui_models_dir,
         "vramBudget": cfg.vram_budget,
@@ -224,11 +227,33 @@ pub(super) async fn tool_get_config(ctx: &McpContext) -> AppResult<McpToolOutput
         "videoVaePrecision": cfg.video_vae_precision,
         "idleUnloadSeconds": cfg.idle_unload_seconds,
         "downloadMirror": cfg.download_mirror,
-        "platoKey": cfg.plato_key,
+        "hasPlatoKey": has_plato_key,
     })))
 }
 
 pub(super) async fn tool_update_config(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
+    if let Some(v) = opt_str(args, "quantProfile") {
+        if !matches!(v.as_str(), "auto" | "int8" | "w4a8" | "nvfp4") {
+            return Err(AppError::msg(format!(
+                "无效的 quantProfile: {v}（仅支持 auto / int8 / w4a8 / nvfp4）"
+            )));
+        }
+    }
+    if let Some(v) = opt_str(args, "videoVaePrecision") {
+        if !matches!(v.as_str(), "auto" | "int8" | "fp16") {
+            return Err(AppError::msg(format!(
+                "无效的 videoVaePrecision: {v}（仅支持 auto / int8 / fp16）"
+            )));
+        }
+    }
+    if let Some(v) = opt_str(args, "downloadMirror") {
+        if !matches!(v.as_str(), "modelscope" | "hf-mirror" | "huggingface") {
+            return Err(AppError::msg(format!(
+                "无效的 downloadMirror: {v}（仅支持 modelscope / hf-mirror / huggingface）"
+            )));
+        }
+    }
+
     let mut cfg = ctx.config.write().await;
     if let Some(v) = opt_str(args, "vramBudget") {
         cfg.vram_budget = v;
@@ -237,14 +262,10 @@ pub(super) async fn tool_update_config(ctx: &McpContext, args: &Value) -> AppRes
         cfg.ram_budget = v;
     }
     if let Some(v) = opt_str(args, "quantProfile") {
-        if matches!(v.as_str(), "auto" | "int8" | "w4a8" | "nvfp4") {
-            cfg.quant_profile = v;
-        }
+        cfg.quant_profile = v;
     }
     if let Some(v) = opt_str(args, "videoVaePrecision") {
-        if matches!(v.as_str(), "auto" | "fp16") {
-            cfg.video_vae_precision = v;
-        }
+        cfg.video_vae_precision = v;
     }
     if let Some(sec) = args.get("idleUnloadSeconds").and_then(|v| v.as_u64()) {
         cfg.idle_unload_seconds = sec.min(86400) as u32;
@@ -277,6 +298,11 @@ pub(super) async fn tool_update_config(ctx: &McpContext, args: &Value) -> AppRes
     if restart {
         let _ = ctx.supervisor.restart(&saved).await;
     }
+    let has_plato_key = saved
+        .plato_key
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     Ok(McpToolOutput::json(json!({
         "ok": true,
         "restartedEngine": restart,
@@ -288,7 +314,7 @@ pub(super) async fn tool_update_config(ctx: &McpContext, args: &Value) -> AppRes
             "videoVaePrecision": saved.video_vae_precision,
             "idleUnloadSeconds": saved.idle_unload_seconds,
             "downloadMirror": saved.download_mirror,
-            "platoKey": saved.plato_key,
+            "hasPlatoKey": has_plato_key,
         }
     })))
 }
@@ -337,14 +363,26 @@ pub(super) async fn tool_create_refmod(ctx: &McpContext, args: &Value) -> AppRes
             temp_downloads.push(dl);
             refs.push(rel);
         } else {
-            refs.push(raw);
+            let safe_abs = ctx.paths.resolve_server_input_path(&raw)?;
+            let rel = ctx
+                .paths
+                .to_rel_path(&safe_abs)
+                .ok_or_else(|| AppError::msg("参考图必须位于受控媒体目录内"))?;
+            refs.push(rel);
         }
     }
     let desc = opt_str(args, "description");
     let cfg = ctx.config.read().await.clone();
-    let res =
-        client::create_refmod(&ctx.paths, &ctx.render_ctrl, &cfg, &name, &refs, desc.as_deref())
-            .await;
+    let res = client::create_refmod_with_supervisor(
+        &ctx.paths,
+        &ctx.supervisor,
+        &ctx.render_ctrl,
+        &cfg,
+        &name,
+        &refs,
+        desc.as_deref(),
+    )
+    .await;
     for dl in temp_downloads {
         ctx.paths.cleanup_uploaded_temp_file(&dl);
     }

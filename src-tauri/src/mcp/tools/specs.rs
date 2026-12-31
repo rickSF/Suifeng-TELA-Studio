@@ -119,7 +119,7 @@ pub fn all_tool_specs() -> Vec<McpToolSpec> {
                     "vramBudget": { "type": "string" },
                     "ramBudget": { "type": "string" },
                     "quantProfile": { "type": "string", "enum": ["auto", "int8", "w4a8", "nvfp4"] },
-                    "videoVaePrecision": { "type": "string", "enum": ["auto", "fp16"] },
+                    "videoVaePrecision": { "type": "string", "enum": ["auto", "int8", "fp16"] },
                     "idleUnloadSeconds": { "type": "integer" },
                     "downloadMirror": { "type": "string", "enum": ["modelscope", "hf-mirror", "huggingface"] },
                     "comfyuiModelsDir": { "type": ["string", "null"] },

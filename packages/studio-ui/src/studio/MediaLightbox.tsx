@@ -27,12 +27,27 @@ export const MediaLightbox: React.FC = () => {
   const [videoDuration, setVideoDuration] = useState<number | null>(null)
   const [imgFailed, setImgFailed] = useState(false)
   const [imgRetrySeq, setImgRetrySeq] = useState(0)
+  const [downloading, setDownloading] = useState(false)
 
+  const stageRef = useRef<HTMLDivElement | null>(null)
   const dragOriginRef = useRef({ startX: 0, startY: 0, originX: 0, originY: 0 })
 
   const currentItem = lightbox.items[lightbox.currentIndex] || lightbox.items[0] || null
   const hasMultiple = lightbox.items.length > 1
   const zoomPct = Math.round(scale * 100)
+
+  const clampLightboxPan = useCallback((x: number, y: number, nextScale: number) => {
+    if (nextScale <= 1.01) return { x: 0, y: 0 }
+    const rect = stageRef.current?.getBoundingClientRect()
+    const w = rect?.width || window.innerWidth || 1200
+    const h = rect?.height || window.innerHeight || 800
+    const maxX = Math.max(0, ((nextScale - 1) * w) / 2)
+    const maxY = Math.max(0, ((nextScale - 1) * h) / 2)
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y))
+    }
+  }, [])
 
   const resetTransform = useCallback(() => {
     setScale(1)
@@ -40,13 +55,16 @@ export const MediaLightbox: React.FC = () => {
     setDragging(false)
   }, [])
 
-  const zoomBy = useCallback((delta: number) => {
-    setScale((prev) => {
-      const next = Math.max(0.5, Math.min(4, Number((prev + delta).toFixed(2))))
-      if (next <= 1) setPan({ x: 0, y: 0 })
-      return next
-    })
-  }, [])
+  const zoomBy = useCallback(
+    (delta: number) => {
+      setScale((prev) => {
+        const next = Math.max(0.5, Math.min(4, Number((prev + delta).toFixed(2))))
+        setPan((cur) => clampLightboxPan(cur.x, cur.y, next))
+        return next
+      })
+    },
+    [clampLightboxPan]
+  )
 
   const stepItem = useCallback(
     (delta: number) => {
@@ -88,6 +106,18 @@ export const MediaLightbox: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [lightbox.isOpen, hasMultiple, currentItem?.kind, stepItem, zoomBy, resetTransform])
 
+  useEffect(() => {
+    if (!lightbox.isOpen || currentItem?.kind !== 'image') return
+    const el = stageRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      zoomBy(e.deltaY < 0 ? 0.2 : -0.2)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [lightbox.isOpen, currentItem?.kind, zoomBy])
+
   const metaParts: string[] = []
   if (currentItem?.subtitle) metaParts.push(currentItem.subtitle)
   if (dims) metaParts.push(`${dims.w} × ${dims.h}`)
@@ -96,17 +126,36 @@ export const MediaLightbox: React.FC = () => {
   }
   const metaText = metaParts.join(' · ')
 
-  const handleDownload = () => {
-    if (!currentItem?.url) return
-    const a = document.createElement('a')
-    a.href = currentItem.url
-    a.download =
+  const handleDownload = async () => {
+    if (!currentItem?.url || downloading) return
+    const rawName =
       currentItem.downloadName ||
       currentItem.title ||
       (currentItem.kind === 'video' ? 'preview.mp4' : 'preview.png')
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+    const safeName = rawName.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'download'
+    const finalName = /\.[a-z0-9]{2,5}$/i.test(safeName)
+      ? safeName
+      : `${safeName}${currentItem.kind === 'video' ? '.mp4' : '.png'}`
+
+    setDownloading(true)
+    try {
+      const resp = await fetch(currentItem.url)
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const blob = await resp.blob()
+      const blobUrl = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = blobUrl
+      a.download = finalName
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500)
+    } catch {
+      window.open(currentItem.url, '_blank', 'noopener,noreferrer')
+    } finally {
+      setDownloading(false)
+    }
   }
 
   return (
@@ -183,7 +232,13 @@ export const MediaLightbox: React.FC = () => {
               </div>
             )}
 
-            <Button variant="glass" size="icon" title="下载原文件" onClick={handleDownload}>
+            <Button
+              variant="glass"
+              size="icon"
+              title="下载原文件"
+              disabled={downloading}
+              onClick={() => void handleDownload()}
+            >
               <IconDownload />
             </Button>
             <Button variant="glass" size="icon" title="关闭预览 (ESC)" onClick={() => lightbox.close()}>
@@ -194,14 +249,10 @@ export const MediaLightbox: React.FC = () => {
 
         {/* Center Media Stage */}
         <div
+          ref={stageRef}
           className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-4 pb-4 sm:px-14"
           onClick={(e) => {
             if (e.target === e.currentTarget) lightbox.close()
-          }}
-          onWheel={(e) => {
-            if (currentItem?.kind !== 'image') return
-            e.preventDefault()
-            zoomBy(e.deltaY < 0 ? 0.2 : -0.2)
           }}
         >
           {hasMultiple && (
@@ -247,12 +298,24 @@ export const MediaLightbox: React.FC = () => {
               }}
               onPointerMove={(e) => {
                 if (!dragging) return
-                setPan({
-                  x: dragOriginRef.current.originX + (e.clientX - dragOriginRef.current.startX),
-                  y: dragOriginRef.current.originY + (e.clientY - dragOriginRef.current.startY)
-                })
+                setPan(
+                  clampLightboxPan(
+                    dragOriginRef.current.originX + (e.clientX - dragOriginRef.current.startX),
+                    dragOriginRef.current.originY + (e.clientY - dragOriginRef.current.startY),
+                    scale
+                  )
+                )
               }}
               onPointerUp={(e) => {
+                if (!dragging) return
+                setDragging(false)
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId)
+                } catch {
+                  // ignore
+                }
+              }}
+              onPointerCancel={(e) => {
                 if (!dragging) return
                 setDragging(false)
                 try {

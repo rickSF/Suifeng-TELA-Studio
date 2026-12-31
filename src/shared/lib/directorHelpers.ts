@@ -63,10 +63,12 @@ export const QUALITY_PRESETS: Array<{
       sampler: 'lcm',
       useTurboLora: true,
       turboStrength: 1.0,
+      turboEngine: 'auto',
       spectralMode: 'off',
       stepCache: 'off',
       upscaler: 'none',
-      latentUpscaler: 'none'
+      latentUpscaler: 'none',
+      codecOpsd: false
     }
   },
   {
@@ -83,10 +85,12 @@ export const QUALITY_PRESETS: Array<{
       sampler: 'res_multistep',
       useTurboLora: false,
       turboStrength: 0,
+      turboEngine: 'auto',
       spectralMode: 'off',
       stepCache: 'liteca',
       upscaler: 'none',
-      latentUpscaler: 'none'
+      latentUpscaler: 'none',
+      codecOpsd: false
     }
   },
   {
@@ -103,10 +107,12 @@ export const QUALITY_PRESETS: Array<{
       sampler: 'euler',
       useTurboLora: false,
       turboStrength: 0,
+      turboEngine: 'auto',
       spectralMode: 'off',
       stepCache: 'off',
       upscaler: 'none',
-      latentUpscaler: 'none'
+      latentUpscaler: 'none',
+      codecOpsd: false
     }
   },
   {
@@ -123,10 +129,12 @@ export const QUALITY_PRESETS: Array<{
       sampler: 'euler',
       useTurboLora: false,
       turboStrength: 0,
+      turboEngine: 'auto',
       spectralMode: 'off',
       stepCache: 'off',
       upscaler: 'relayvsr',
-      latentUpscaler: 'none'
+      latentUpscaler: 'none',
+      codecOpsd: false
     }
   }
 ]
@@ -134,9 +142,14 @@ export const QUALITY_PRESETS: Array<{
 /** 根据当前管线核心参数自动判断是否匹配某一内置模式，若用户已手动调整则归类为 custom（自定义） */
 export function detectMatchingPreset(pipe: DirectorPipelineConfig): DirectorQualityPreset {
   const effLatent = pipe.latentUpscaler || 'none'
+  const effTurboEngine = pipe.turboEngine || 'auto'
+  const effCodecOpsd = Boolean(pipe.codecOpsd)
   for (const preset of QUALITY_PRESETS) {
     const p = preset.patch
     const sameTurbo = Boolean(pipe.useTurboLora) === Boolean(p.useTurboLora)
+    const sameTurboEngine = !pipe.useTurboLora || effTurboEngine === (p.turboEngine || 'auto')
+    const sameTurboStrength =
+      !pipe.useTurboLora || Math.abs((pipe.turboStrength ?? 1.0) - (p.turboStrength ?? 1.0)) < 0.02
     const sameSteps = pipe.steps === p.steps
     const sameCfg = Math.abs((pipe.useTurboLora ? 1.0 : pipe.cfg) - (p.cfg ?? 1.0)) < 0.05
     const sameSampler = pipe.sampler === p.sampler
@@ -144,15 +157,19 @@ export function detectMatchingPreset(pipe: DirectorPipelineConfig): DirectorQual
     const sameCache = (pipe.stepCache || 'off') === (p.stepCache || 'off')
     const sameUp = (pipe.upscaler || 'none') === (p.upscaler || 'none')
     const sameLatent = effLatent === (p.latentUpscaler || 'none')
+    const sameCodecOpsd = effCodecOpsd === Boolean(p.codecOpsd)
     if (
       sameTurbo &&
+      sameTurboEngine &&
+      sameTurboStrength &&
       sameSteps &&
       sameCfg &&
       sameSampler &&
       sameSpectral &&
       sameCache &&
       sameUp &&
-      sameLatent
+      sameLatent &&
+      sameCodecOpsd
     ) {
       return preset.key
     }
@@ -749,15 +766,32 @@ export function tokenizePromptWithMentions(prompt: string, catalog: DirectorMent
   return segments
 }
 
+function removeTagOccurrencesOnce(source: string, tags?: string[]): string {
+  if (!source || !tags?.length) return source
+  let next = source
+  for (const tag of tags) {
+    const idx = next.toLowerCase().indexOf(tag.toLowerCase())
+    if (idx >= 0) {
+      next = next.slice(0, idx) + next.slice(idx + tag.length)
+    }
+  }
+  return next
+}
+
 export function checkCanInsertMentionForShot(
   project: DirectorProject | null,
   shot: DirectorShot | null,
   tag: string,
-  pendingTags?: string[]
+  pendingTags?: string[],
+  replacedTags?: string[]
 ): { ok: boolean; reason?: string } {
   const parsed = parseMediaTag(tag)
   if (!parsed || !project) return { ok: true }
-  const usage = getShotActiveRefUsage(project, shot)[parsed.kind]
+  const effectiveShot =
+    shot && replacedTags?.length
+      ? { ...shot, prompt: removeTagOccurrencesOnce(shot.prompt || '', replacedTags) }
+      : shot
+  const usage = getShotActiveRefUsage(project, effectiveShot)[parsed.kind]
   const active = new Set<number>(usage.activeSlots)
   for (const pt of pendingTags || []) {
     const p = parseMediaTag(pt)
@@ -778,17 +812,23 @@ export function checkCanInsertMentionForGlobal(
   project: DirectorProject | null,
   activeShot: DirectorShot | null,
   tag: string,
-  pendingTags?: string[]
+  pendingTags?: string[],
+  replacedTags?: string[]
 ): { ok: boolean; reason?: string } {
   const parsed = parseMediaTag(tag)
   if (!parsed || !project) return { ok: true }
   const label = KIND_LABELS[parsed.kind]
   const limit = MAX_SHOT_REF_LIMITS[parsed.kind]
 
+  const effectiveCommonPrompt = replacedTags?.length
+    ? removeTagOccurrencesOnce(project.shared.commonPrompt || '', replacedTags)
+    : project.shared.commonPrompt || ''
+
   // 即使当前临时关闭了全局开关，也按启用状态校验，避免打开开关时突破模型上限
-  const effectiveProject: DirectorProject = project.shared.commonEnabled
-    ? project
-    : { ...project, shared: { ...project.shared, commonEnabled: true } }
+  const effectiveProject: DirectorProject = {
+    ...project,
+    shared: { ...project.shared, commonEnabled: true, commonPrompt: effectiveCommonPrompt }
+  }
 
   const shotsToCheck: DirectorShot[] = []
   if (activeShot) shotsToCheck.push(activeShot)
@@ -828,6 +868,29 @@ export function checkCanInsertMentionForGlobal(
         reason: isCurrent
           ? `全局 + 当前分镜${label}引用已达上限（${slots.size}/${usage.limit}），无法继续添加`
           : `添加后「${sh.title}」的${label}引用将超出上限（${usage.limit}），无法继续添加`
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** 校验开启全局风格前缀后是否会导致任意分镜超出 9图 / 3视 / 3音 引用上限 */
+export function validateCommonPromptEnable(
+  project: DirectorProject | null
+): { ok: boolean; reason?: string } {
+  if (!project) return { ok: true }
+  const effectiveProject: DirectorProject = {
+    ...project,
+    shared: { ...project.shared, commonEnabled: true }
+  }
+  for (const sh of project.shots) {
+    const usage = getShotActiveRefUsage(effectiveProject, sh)
+    for (const kind of ['image', 'video', 'audio'] as const) {
+      if (usage[kind].count > usage[kind].limit) {
+        return {
+          ok: false,
+          reason: `开启后「${sh.title}」的${KIND_LABELS[kind]}引用将达到 ${usage[kind].count}/${usage[kind].limit}（超出上限），请先减少该分镜或全局中的${KIND_LABELS[kind]}引用`
+        }
       }
     }
   }

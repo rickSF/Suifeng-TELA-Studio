@@ -1,0 +1,74 @@
+# New, dedicated private gateway only. Render @@HOST@@ with render_gateway.py.
+# Include once inside http {}. No existing public Studio vhost may bypass this gateway.
+# Install only on a verified instance that is running the paired gateway.
+map "$request_method:$request_uri:$status:$upstream_status:$cookie_tela_session" $suifeng_pair_version {
+    default "";
+    ~^GET:/api/compute/info:200:200:$ "1";
+}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @@HOST@@;
+    access_log off;
+    error_log /dev/null crit;
+    server_tokens off;
+
+    if ($host != "@@HOST@@") { return 403; }
+    if ($http_origin !~ "^$|^https://@@ORIGIN_RE@@$") { return 403; }
+    if ($http_authorization != "") { return 403; }
+    add_header X-Suifeng-Pair $suifeng_pair_version always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options DENY always;
+
+    location = /api/auth/login {
+        if ($request_uri != "/api/auth/login") { return 400; }
+        if ($request_method != POST) { return 405; }
+        client_max_body_size 1k;
+        proxy_hide_header X-Suifeng-Pair;
+        proxy_pass_request_headers off;
+        proxy_set_header Host @@HOST@@;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Content-Type $content_type;
+        proxy_set_header Content-Length $content_length;
+        proxy_set_header Connection close;
+        proxy_next_upstream off;
+        proxy_read_timeout 6s;
+        proxy_pass http://127.0.0.1:18189/api/auth/login;
+    }
+
+    location = /api/auth/portal {
+        if ($request_uri != "/api/auth/portal") { return 400; }
+        if ($request_method != POST) { return 405; }
+        if ($http_origin != "https://@@HOST@@") { return 403; }
+        client_max_body_size 1k;
+        proxy_hide_header X-Suifeng-Pair;
+        proxy_pass_request_headers off;
+        proxy_set_header Host @@HOST@@;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header Content-Type $content_type;
+        proxy_set_header Content-Length $content_length;
+        proxy_set_header Connection close;
+        proxy_next_upstream off;
+        proxy_read_timeout 6s;
+        proxy_pass http://127.0.0.1:18189/api/auth/portal;
+    }
+    location ^~ /suifeng-pair/ { return 404; }
+    location / {
+        client_max_body_size 512m;
+        proxy_http_version 1.1;
+        proxy_set_header Host @@HOST@@;
+        proxy_set_header Authorization "";
+        proxy_set_header Proxy-Authorization "";
+        proxy_set_header Connection "";
+        proxy_hide_header X-Suifeng-Pair;
+        proxy_hide_header Access-Control-Allow-Origin;
+        proxy_hide_header Access-Control-Allow-Credentials;
+        proxy_next_upstream off;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_pass http://127.0.0.1:8188;
+    }
+}

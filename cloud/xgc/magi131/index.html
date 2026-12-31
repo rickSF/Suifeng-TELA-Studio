@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAGI 2 · 随风 TELA Studio</title><link rel="stylesheet" href="/magi2/style.css"><script defer src="/magi2/app.js"></script></head>
+<body><header><a href="/">‹　随风 TELA Studio</a><span>仙宫云　/　V13</span></header>
+<main><div class="intro"><h1>MAGI 2 <small>多模态视频</small></h1><span class="badge" id="badge">连接中</span></div>
+<div class="grid"><form id="form"><fieldset id="inputs">
+<label>首帧图片（可选）<input id="first" type="file" accept="image/jpeg,image/png,image/webp"></label>
+<label>参考图片、视频、音频<input id="refs" type="file" multiple accept="image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,audio/flac"></label>
+<p class="tip">不选素材即为文生视频。首帧固定开场，参考素材可混用。共 ≤32 MiB，音视频 2–30 秒，每类合计 ≤60 秒。</p>
+<div id="tags"></div>
+<div class="line"><button type="button" id="clear">清空素材</button><label>秒数 <input id="seconds" type="number" min="1" max="10" value="2" required></label></div>
+<label>生成档位<select id="profile">
+<option value="standard" selected>标准质量 · 25 fps · 16 步 · Spark</option>
+<option value="preview">快速预览 · 12.5 fps · 8 步 · DMD2 加速 LoRA</option>
+</select></label></fieldset><label for="prompt">画面描述</label><textarea id="prompt" rows="8" maxlength="1200" placeholder="描述画面中的主体、光线、动作与镜头运动…" required></textarea>
+<div class="line"><button type="button" class="link" id="example">填入示例</button><small id="count">0 / 1200</small></div>
+<label for="seed">随机种子</label><div class="seed"><input type="number" min="0" max="2147483647" id="seed" required><button type="button" id="random">换一组</button></div>
+<button id="send" class="primary" disabled>生成视频　→</button><p id="notice" role="status"></p>
+<p class="tip">需至少 44 GiB 空闲显存。请勿同时在其他工具启动 GPU 任务。关闭网页不会中止生成或停止实例计费。</p></form>
+<section><div id="running" hidden><div class="line"><strong id="stage"></strong><button type="button" id="cancel">取消生成</button></div><progress id="meter" max="100"></progress><div class="line"><small id="elapsed"></small><small id="eta"></small></div></div><div id="preview"><div id="empty"><div class="art" aria-hidden="true">◫</div><h2 id="head">等待第一段视频</h2><p id="message">生成后在这里预览和下载</p></div><video controls playsinline hidden></video></div>
+<div class="line"><span id="caption"></span><a id="download" download hidden>下载 MP4 ↓</a></div>
+<h3>本次会话</h3><div id="list"></div><small>最多显示最近 25 条。退出登录或服务重启后无法在此找回，请及时下载。</small></section></div></main></body></html>

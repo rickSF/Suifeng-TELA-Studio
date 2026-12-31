@@ -51,6 +51,7 @@ pub struct ModelPackInfo {
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn file_spec(
     id: &str,
     label: &str,
@@ -91,7 +92,7 @@ impl ModelFileSpec {
 
 // Match the same roles used by the quick creation engine. Don't infer that a
 // particular quantization, specialized adapter or NVFP4 checkpoint is present.
-fn reusable_weight(id: &str, inv: &ModelInventory) -> Option<String> {
+fn reusable_weight(id: &str, inv: &ModelInventory, qp: &str) -> Option<String> {
     let find = |list: &[String], pattern: &str| {
         list.iter()
             .find(|n| n.to_ascii_lowercase().replace(['-', '_'], "").contains(pattern))
@@ -100,14 +101,14 @@ fn reusable_weight(id: &str, inv: &ModelInventory) -> Option<String> {
     match id {
         "ref2va_int4" | "ref2va_int8" => inv.default_ref2va.clone(),
         "fl2va_int4" | "fl2va_int8" => inv.default_fl2va.clone(),
-        "qwen3vl_int4" | "qwen3vl_int8" => find(&inv.text_encoders, "qwen3vl32b"),
+        "qwen3vl_int4" | "qwen3vl_int8" => crate::tela::engine_models::h3_encoder(&inv.text_encoders, qp),
         "vae_video_int8" if inv.has_video_vae => find(&inv.vaes, "minimaxh3videovaeint8"),
         "vae_audio" if inv.has_audio_vae => find(&inv.vaes, "minimaxh3audiovae"),
         "preview_tae" => find(&inv.vaes, "taeh3decoderint8"),
         "h3_image_int4" | "h3_image_int8" => inv.default_h3_image.clone(),
         "ostris_image_vae" if inv.has_image_vae => find(&inv.vaes, "h3imagevae"),
         "ideogram_4_6_int8" => inv.default_ideogram.clone(),
-        "qwen3vl_8b_int8" => find(&inv.text_encoders, "qwen3vl8b"),
+        "qwen3vl_8b_int8" => crate::tela::engine_models::ideogram_encoder(&inv.text_encoders),
         "flux2_vae" => find(&inv.vaes, "flux2vae"),
         _ => None,
     }
@@ -174,7 +175,8 @@ pub fn build_model_packs(
         "main",
     );
 
-    let raw_packs: Vec<(&str, &str, &str, &str, &str, u32, Vec<ModelFileSpec>)> = vec![
+    type RawPackEntry<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, u32, Vec<ModelFileSpec>);
+    let raw_packs: Vec<RawPackEntry<'_>> = vec![
         // ==================== 1. 核心视频 (core) ====================
         (
             "video_core_int4",
@@ -833,7 +835,7 @@ pub fn build_model_packs(
                     f.is_external = is_ext;
                     installed_bytes += f.bytes;
                 } else {
-                    f.reusable_name = reusable_weight(&f.id, &inventory);
+                    f.reusable_name = reusable_weight(&f.id, &inventory, &cfg.quant_profile);
                 }
             }
             let installed = files.iter().all(|f| f.installed);

@@ -206,9 +206,16 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
         apiUpscaler
       )
       setExportedPath(saved)
+      if (!isDesktop) {
+        triggerBrowserDownload(saved)
+      }
       pushToast(
         'success',
-        apiUpscaler ? `已完成 ${activeUpscaler.label} 超清合并导出` : '完整影片已合并导出'
+        apiUpscaler
+          ? `已完成 ${activeUpscaler.label} 超清合并导出`
+          : isDesktop
+            ? '完整影片已合并导出'
+            : '完整影片已合并完成，正在开始下载'
       )
     } catch (err) {
       pushToast('error', String(err))
@@ -221,12 +228,16 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
     <Dialog
       open={open}
       onOpenChange={(v) => {
+        if (!v && exporting) {
+          pushToast('info', '正在导出影片，请等待完成')
+          return
+        }
         if (!v) setExportedPath(null)
         onOpenChange(v)
       }}
     >
-      <DialogContent className="max-w-xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90vh] max-w-xl flex-col overflow-hidden">
+        <DialogHeader className="shrink-0">
           <div className="flex items-center gap-2.5">
             <DialogTitle>合并导出完整影片 (MP4)</DialogTitle>
             <Badge variant="secondary" className="font-mono tabular-nums">
@@ -238,7 +249,7 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4 pt-2">
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto pt-2 pr-1">
           {/* 汇总条 */}
           <div className="flex items-center justify-between rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/55 px-4 py-3 text-sm">
             <div className="flex items-center gap-2.5">
@@ -411,8 +422,8 @@ export const ExportMovieDialog: React.FC<Props> = ({ open, onOpenChange }) => {
           )}
         </div>
 
-        <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+        <DialogFooter className="shrink-0">
+          <Button variant="secondary" disabled={exporting} onClick={() => onOpenChange(false)}>
             关闭
           </Button>
           <Button

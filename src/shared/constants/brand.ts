@@ -1,5 +1,6 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 /** 随风项目与上游归属统一由此处维护。 */
+import { version as studioVersion } from '../../../package.json'
 export const PROJECT_REPOSITORIES = [
   {
     name: '随风 TELA Studio',
@@ -29,7 +30,7 @@ export const PROJECT_REPOSITORIES = [
 
 export const BRAND_CONFIG = {
   appName: '随风 TELA Studio',
-  appVersion: '0.1.0',
+  appVersion: studioVersion,
   appTagline: 'AI 影视创作工作台 · 从画面构想到逐镜成片',
 
   // 同系列生态旗舰产品：像素图图（PixLab）

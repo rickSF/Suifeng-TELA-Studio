@@ -291,7 +291,7 @@ export const AboutView: React.FC<{ onOpenTutorials: () => void }> = ({ onOpenTut
                     <span>图片创作与二次采样</span>
                   </div>
                   <ul className="flex flex-col gap-1.5 text-[12.5px] leading-relaxed text-muted-foreground list-disc pl-4">
-                    <li>支持文生图（最高 16MP）、参考修图及最多 6 张多图融合。</li>
+                    <li>支持文生图（最高 16MP）、参考修图及最多 4 张多图融合。</li>
                     <li>开启「二次采样细化」后，可在初版生成后进行二轮细节重绘或潜空间放大，显著提升纹理清晰度。</li>
                     <li>生成后的图片可直接从下方「最近快速创作」拖入左侧输入框作为修图或视频首帧。</li>
                   </ul>

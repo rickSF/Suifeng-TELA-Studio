@@ -114,8 +114,9 @@ pub async fn create_refmod(
     description: Option<String>,
 ) -> AppResult<String> {
     let cfg = state.config.read().await.clone();
-    client::create_refmod(
+    client::create_refmod_with_supervisor(
         &state.paths,
+        &state.supervisor,
         &state.render_ctrl,
         &cfg,
         &name,

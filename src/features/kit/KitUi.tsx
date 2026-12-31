@@ -1,5 +1,7 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 import { kitModels } from './models'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   IconAlertTriangle,
@@ -17,6 +19,7 @@ import { useStudioStore } from '@/stores/useStudioStore'
 import {
   buildMediaUrl,
   type ImageRole,
+  type ImagePromptContext,
   copyTextToClipboard,
   telaApi,
   type KitStatus,
@@ -103,7 +106,7 @@ export function MissingModelsBanner() {
   }
 
   return (
-    <div className="pointer-events-none fixed left-1/2 top-16 z-[90] w-[min(920px,calc(100vw-32px))] -translate-x-1/2">
+    <div className="pointer-events-none fixed left-1/2 top-16 z-40 w-[min(920px,calc(100vw-32px))] -translate-x-1/2">
       <div className="pointer-events-auto flex flex-col gap-2 rounded-2xl border border-amber-500/40 bg-[var(--studio-surface)] px-4 py-3 text-[13px] shadow-lg backdrop-blur-md">
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 items-start gap-2.5">
@@ -152,12 +155,13 @@ export function MissingModelsBanner() {
           <Button size="xs" variant="secondary" onClick={() => void goHome('models')}>
             其他下载源
           </Button>
+          <ComputeButton invite />
           <Button size="xs" variant="secondary" disabled={busy} onClick={() => void handleRefresh()}>
             <IconRefresh className={`size-3.5 ${busy ? 'animate-spin' : ''}`} />
             刷新模型
           </Button>
           <span className="text-[11.5px] text-muted-foreground">
-            按上面的相对路径放入整合包。已安装的模型无需重复下载。
+            请放入当前算力端的模型目录。已安装的模型无需重复下载。
           </span>
         </div>
       </div>
@@ -274,7 +278,7 @@ export function TutorialsModal({
           </div>
 
           <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 px-4 py-3 text-xs text-muted-foreground">
-            <div className="mb-1.5 font-semibold text-foreground">本机整合包组件状态</div>
+            <div className="mb-1.5 font-semibold text-foreground">当前工作区组件状态</div>
             {loading ? (
               <div>正在检查本地组件…</div>
             ) : (
@@ -293,10 +297,12 @@ export function TutorialsModal({
                   ) : (
                     <IconAlertTriangle className="size-4 text-amber-500" />
                   )}
-                  本地提示词 AI 优化：
+                  本地提示词 AI 优化
                   {kit?.llamaReady
                     ? `已就绪（${kit.llmModelName || 'models\\llm'}）`
-                    : `未检测到 models\\llm 模型或 llama-server，请从夸克网盘下载`}
+                    : kit?.llamaServerPath
+                      ? '请在模型中心关联含 llm 子目录的共享模型库，或将主模型放入包内 models/llm'
+                      : '未找到 llama-server，请检查整合包运行组件'}
                 </li>
                 <li className="flex items-center gap-2">
                   {kit?.audio?.runtime ? (
@@ -329,41 +335,72 @@ const imageRoles = {
 // Recover previous choices from an applied H3 prompt, including saved projects.
 function previousRole(prompt: string, slot: number): ImageRole | undefined {
   const definition = prompt.split('\n').find(line =>
-    line.startsWith('<Subject ') && line.includes(`from <Picture ${slot}>, used for`))
+    line.startsWith('<Subject ') && (line.includes(`from <Picture ${slot}>, used for`) || line.includes(`来自 <Picture ${slot}>，`)))
+  if (definition?.includes('为场景参考，')) return 'scene'
+  if (definition?.includes('为动作参考，')) return 'action'
+  if (definition?.includes('为物品参考，')) return 'object'
+  if (definition?.includes('为人物参考，')) return 'person'
   if (definition?.includes('is the setting ')) return 'scene'
   if (definition?.includes('is the movement guide ')) return 'action'
   if (definition?.includes('is the object ')) return 'object'
   if (definition?.includes('is the performer ')) return 'person'
 }
 
+const promptLanguageKey = 'studio:prompt-output-language:v1'
+function preferredLanguage(): 'zh' | 'en' {
+  try { return localStorage.getItem(promptLanguageKey) === 'en' ? 'en' : 'zh' }
+  catch { return 'zh' }
+}
+
 export function PromptOptimizeButton({
   value,
   onChange,
   video,
+  image,
   kind
 }: {
   value: string
   video?: VideoPromptContext
+  image?: ImagePromptContext
   onChange: (next: string) => void
   kind: 'video' | 'image' | 'ideogram'
 }) {
-  const isVideo = kind === 'video'
+  const isVideo = kind === 'video' && !image
+  const inputs = [
+    ...(image?.source ? [{ label: '原图', path: image.source }] : []),
+    ...(image?.refs ?? []).map((path, i) => ({ label: '参考图 ' + (i + 1), path })),
+    ...(image?.mask ? [{ label: image.invert ? '反转蒙版 · 黑色区域可改' : '蒙版', path: image.mask }] : []),
+    ...(video?.first ? [{ label: '首帧', path: video.first }] : []),
+    ...(video?.last ? [{ label: '尾帧', path: video.last }] : [])
+  ]
+  const needsSource = image && image.mode !== 'generate' && !image.source
   const [guides, setGuides] = useState(false)
   const pictures = video?.refs.filter(a => a.kind === 'image') ?? []
   const [roles, setRoles] = useState<Record<string, ImageRole | ''>>({})
   const pictureKey = (a: VideoPromptContext['refs'][number]) => `${a.slot}:${a.path}`
   const selectedRole = (a: VideoPromptContext['refs'][number]) =>
     roles[pictureKey(a)] ?? a.role ?? previousRole(value, a.slot) ?? ''
-  const numImages = Number(!!video?.first) + Number(!!video?.last) + pictures.length
+  const numImages = inputs.length + pictures.length
   const h3mode = video?.refs.length ? 'Ref2VA' : video?.first ? (video.last ? 'FL2VA' : 'I2VA') : video?.last ? 'L2VA' : 'T2VA'
   const [open, setOpen] = useState(false)
   const [action, setAction] = useState<'expand' | 'polish' | 'translate'>('expand')
-  const [language, setLanguage] = useState<'en' | 'zh'>('en')
+  const [language, setLanguage] = useState<'en' | 'zh'>(preferredLanguage)
+  const outputLanguage = action === 'translate' ? 'en' : language
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState('')
   const [error, setError] = useState('')
   const [meta, setMeta] = useState('')
   const [copied, setCopied] = useState(false)
+  const requestId = useRef(0)
+  const contextKey = JSON.stringify([value, kind, video, image])
+  useEffect(() => {
+    ++requestId.current
+    setBusy(false)
+    setResult('')
+    setMeta('')
+    setError('')
+    return () => { ++requestId.current }
+  }, [contextKey])
   const [quarkUrl, setQuarkUrl] = useState(DEFAULT_QUARK)
 
   useEffect(() => {
@@ -375,32 +412,50 @@ export function PromptOptimizeButton({
     void telaApi.getKitStatus().then(s => { setQuarkUrl(s.quarkUrl || DEFAULT_QUARK); setGuides(s.h3Guides) }).catch(() => {})
   }, [open])
 
+  const resetResult = () => {
+    setResult('')
+    setMeta('')
+    setError('')
+    setCopied(false)
+  }
+
   const run = async () => {
+    if (busy) return
+    if (needsSource || inputs.some(i => !i.path.trim()) || pictures.some(p => !p.path?.trim())) {
+      setError('缺少原始素材或参考图，请重新选择后再优化。')
+      return
+    }
     if (!value.trim()) {
       setError('请先输入原始提示词')
       return
     }
+    const id = ++requestId.current
     setBusy(true)
-    setResult('')
-    setError('')
-    setCopied(false)
+    resetResult()
     try {
       const resp = await telaApi.optimizePrompt({
         prompt: value.trim(),
         action,
+        image,
         video: video && {
           ...video,
           refs: video.refs.map(a => a.kind === 'image' ? { ...a, role: selectedRole(a) || undefined } : a)
         },
-        language: isVideo || action === 'translate' ? 'en' : language,
+        language: outputLanguage,
         kind
       })
+      if (id !== requestId.current) return
+      if (numImages > 0 && resp.imageCount !== numImages) {
+        setError('当前算力端未确认处理全部图片，已丢弃本次结果。请更新算力端，或检查参考图和配套的 mmproj 读图组件。')
+        return
+      }
       setResult(resp.text)
-      setMeta(`${resp.model || '本地模型'} · ${(resp.elapsedMs / 1000).toFixed(1)}s`)
+      const seen = numImages ? '已处理 ' + numImages + ' 张图 · ' : ''
+      setMeta(`${seen}${outputLanguage === 'zh' ? '中文' : 'English'} · ${resp.model || '本地模型'} · ${(resp.elapsedMs / 1000).toFixed(1)}s`)
     } catch (err) {
-      setError(String(err).replace(/^Error:\s*/, ''))
+      if (id === requestId.current) setError(String(err).replace(/^Error:\s*/, ''))
     } finally {
-      setBusy(false)
+      if (id === requestId.current) setBusy(false)
     }
   }
 
@@ -413,7 +468,7 @@ export function PromptOptimizeButton({
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => { setLanguage(preferredLanguage()); setAction('expand'); setOpen(true) }}
         className="inline-flex items-center gap-1 rounded-lg border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-2 py-1 text-[11.5px] font-semibold text-[var(--studio-accent)] transition hover:border-[var(--studio-accent)] hover:bg-[var(--studio-surface-3)] cursor-pointer"
         title={isVideo ? '根据视频模式与已选参考图生成 H3 标准提示词' : '用本地 Qwen 模型扩写 / 润色 / 中译英'}
       >
@@ -438,12 +493,15 @@ export function PromptOptimizeButton({
                   <div>
                     <div className="text-[15px] font-bold text-foreground">AI 提示词优化</div>
                     <div className="text-xs text-muted-foreground">
-                      {kind === 'ideogram'
+                      {image?.mode === 'dub' ? '视频配音提示词'
+                        : image?.mode === 'facefix' ? '脸部修复提示词'
+                        : image?.mode === 'inpaint' ? '局部重绘提示词'
+                        : kind === 'ideogram'
                         ? 'Ideogram 4.6 图像提示词'
                         : kind === 'image'
                           ? 'H3 静帧图像提示词'
                           : 'H3 标准视频提示词 · ' + h3mode}{' '}
-                      · 本地 Qwen 模型，断网可用
+                      · 当前算力端的 Qwen 模型
                     </div>
                   </div>
                 </div>
@@ -465,6 +523,20 @@ export function PromptOptimizeButton({
                   </div>
                 </div>
 
+                {needsSource && <p role="alert" className="text-xs text-amber-600">请先选择要编辑的原始素材，再优化提示词。</p>}
+                {inputs.length > 0 && (
+                  <div className="rounded-xl bg-[var(--studio-surface-2)] px-3 py-2 text-xs">
+                    <div className="mb-2 font-semibold">本次读图 · {inputs.length} 张</div>
+                    <div className="flex flex-wrap gap-2">{inputs.map(({ label, path }) => {
+                      const clip = /\.(mp4|mov|webm|mkv|avi)$/i.test(path)
+                      return <figure key={label} className="flex items-center gap-2 rounded-lg bg-[var(--studio-surface)] p-1.5 pr-3">
+                        {clip ? <IconSparkles className="size-4" /> : <img alt={label} src={buildMediaUrl(path)} className="size-12 rounded-md object-contain" />}
+                        <figcaption>{clip ? (label === '原图' ? '原视频首帧' : label + '首帧') : label}</figcaption>
+                      </figure>
+                    })}</div>
+                    {image?.mode === 'edit' && <p className="mt-2 text-muted-foreground">只修改你指定的内容，其余部分以原图为准。</p>}
+                  </div>
+                )}
                 {isVideo && (
                   <div className="rounded-xl bg-[var(--studio-surface-2)] px-3 py-2 text-xs leading-relaxed text-muted-foreground">
                     <strong className="text-foreground">
@@ -500,8 +572,9 @@ export function PromptOptimizeButton({
                         </div>
                       </>
                     ) : (
-                      <p>{numImages ? '首尾帧保留完整构图。只参考人物时请选择「全能参考」。' : '未选参考图。'}英文描述，保留对白和画面文字的原语言。</p>
+                      <p>{numImages ? '首尾帧保留完整构图。只参考人物时请选择「全能参考」。' : '未选参考图。'}</p>
                     )}
+                    <p className="mt-1">使用{outputLanguage === 'zh' ? '中文' : '英文'}描述画面，保留对白和画面文字的原语言。H3 字段名和素材编号保持原格式。</p>
                     {video?.refs.some((a) => a.kind !== 'image') && <p>视频和音频仅保留引用编号，不做内容识别。</p>}
                   </div>
                 )}
@@ -521,9 +594,10 @@ export function PromptOptimizeButton({
                           type="button"
                           disabled={busy}
                           onClick={() => {
+                            if (action !== opt.key) resetResult()
                             setAction(opt.key)
-                            if (opt.key === 'translate') setLanguage('en')
                           }}
+                          aria-pressed={action === opt.key}
                           className={`rounded-lg px-3 py-1.5 transition cursor-pointer disabled:opacity-50 ${
                             action === opt.key
                               ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
@@ -535,22 +609,27 @@ export function PromptOptimizeButton({
                       ))}
                     </div>
                   </div>
-                  {!isVideo && <div className="flex flex-col gap-1.5">
-                    <div className="text-xs font-semibold text-muted-foreground">输出语言</div>
+                  <div role="group" aria-label="输出语言" className="flex flex-col gap-1.5">
+                    <div className="text-xs font-semibold text-muted-foreground">输出语言{action === 'translate' && ' · 中译英固定英文'}</div>
                     <div className="flex items-center gap-1 rounded-xl bg-[var(--studio-surface-2)] p-1 text-xs font-semibold">
                       {(
                         [
-                          { key: 'en', label: 'English' },
-                          { key: 'zh', label: '中文' }
+                          { key: 'zh', label: '中文' },
+                          { key: 'en', label: 'English' }
                         ] as const
                       ).map((opt) => (
                         <button
                           key={opt.key}
                           type="button"
                           disabled={busy || action === 'translate'}
-                          onClick={() => setLanguage(opt.key)}
+                          aria-pressed={outputLanguage === opt.key}
+                          onClick={() => {
+                            if (language !== opt.key) resetResult()
+                            setLanguage(opt.key)
+                            try { localStorage.setItem(promptLanguageKey, opt.key) } catch { /* Session only. */ }
+                          }}
                           className={`rounded-lg px-3 py-1.5 transition cursor-pointer disabled:opacity-40 ${
-                            (action === 'translate' ? 'en' : language) === opt.key
+                            outputLanguage === opt.key
                               ? 'bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]'
                               : 'text-muted-foreground hover:text-foreground'
                           }`}
@@ -559,8 +638,8 @@ export function PromptOptimizeButton({
                         </button>
                       ))}
                     </div>
-                  </div>}
-                  <Button size="sm" variant="accent" className="mt-5" disabled={busy} onClick={() => void run()}>
+                  </div>
+                  <Button size="sm" variant="accent" className="mt-5" disabled={busy || !!needsSource} onClick={() => void run()}>
                     <IconSparkles className="size-4" />
                     {busy ? '生成中…' : '开始优化'}
                   </Button>
@@ -568,7 +647,7 @@ export function PromptOptimizeButton({
 
                 {busy && (
                   <div className="rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground">
-                    正在加载本地 Qwen 模型并生成提示词…首次使用需要加载模型，耗时取决于显卡和文本长度。开始渲染前会自动释放显存。
+                    正在使用 Qwen 生成{outputLanguage === 'zh' ? '中文' : '英文'}提示词…首次加载模型需要一些时间，开始渲染前会自动释放显存。
                   </div>
                 )}
 
@@ -583,7 +662,7 @@ export function PromptOptimizeButton({
                           onClick={() => void telaApi.openExternalUrl(quarkUrl)}
                         >
                           <IconCloudDownload className="size-3.5" />
-                          打开夸克网盘下载 models\llm
+                          缺少模型时从夸克网盘下载
                         </Button>
                       </div>
                     )}

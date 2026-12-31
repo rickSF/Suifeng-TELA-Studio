@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { cn } from '../lib/utils'
 
 export interface ResizerHandleProps {
@@ -27,9 +27,19 @@ export const ResizerHandle: React.FC<ResizerHandleProps> = ({
   tooltip
 }) => {
   const [dragging, setDragging] = useState(false)
+  const cleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.()
+      cleanupRef.current = null
+    }
+  }, [])
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
     e.preventDefault()
+    cleanupRef.current?.()
     const startPos = orientation === 'vertical' ? e.clientX : e.clientY
     const startVal = valuePx
     setDragging(true)
@@ -42,14 +52,18 @@ export const ResizerHandle: React.FC<ResizerHandleProps> = ({
       onResize(clamped)
     }
 
-    const onUp = () => {
+    const cleanup = () => {
       setDragging(false)
       window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
+      if (cleanupRef.current === cleanup) cleanupRef.current = null
     }
 
+    cleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
   }
 
   if (orientation === 'vertical') {

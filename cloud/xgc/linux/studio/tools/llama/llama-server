@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+D=/root/suifeng-v12-5ef260a/studio/tools/llama
+export LD_LIBRARY_PATH="$D:/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/usr/lib/x86_64-linux-gnu"
+exec "$D/llama-server.bin" "$@"

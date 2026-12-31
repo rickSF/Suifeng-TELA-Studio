@@ -1,12 +1,16 @@
 //! 导演台推理客户端统一门面（视频分镜渲染、Take 超清，及底层执行/工作坊/角色卡重导出）
 //!
 //! 职责拆分：
-//! - controller: GPU 并发锁与进度推送器
-//! - cli: 	ela render CLI 桥接、显存降档重试与错误翻译
-//! - ideo_exec: 统一视频 HTTP/轮询/预览/CLI 回退执行状态机
-//! - image_exec: 统一图像推理与二次采样细化引擎
-//! - workshop: 导演台工作坊生图/修图/二次采样
+//! - `controller`: GPU 并发锁与进度推送器
+//! - `cli`: `tela render` CLI 桥接、显存降档重试与错误翻译
+//! - `video_exec`: 统一视频 HTTP/轮询/预览/CLI 回退执行状态机
+//! - `image_exec`: 统一图像推理与二次采样细化引擎
+//! - `workshop`: 导演台工作坊生图/修图/二次采样
 //! - `refmod`: RefMod 角色固定卡制作与删除
+
+#[path = "render_models.rs"]
+mod render_models;
+pub(crate) use render_models::{http_render_body, resolve_render_models};
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -36,7 +40,8 @@ pub use crate::tela::controller::{
     JobProgressEvent, ProgressReporter, RenderController, RenderRunGuard,
 };
 pub use crate::tela::refmod::{
-    create_refmod, delete_refmod, list_refmod_infos, set_refmod_thumb, RefModInfo,
+    create_refmod, create_refmod_with_supervisor, delete_refmod, list_refmod_infos,
+    set_refmod_thumb, RefModInfo,
 };
 pub use crate::tela::workshop::{
     generate_workshop_image, generate_workshop_image_with_source, WorkshopImageRequest,
@@ -80,7 +85,39 @@ pub async fn render_director_shot_with_source(
     shot_id: &str,
     history_source: &str,
 ) -> AppResult<DirectorProject> {
-    let project = store::get_project(paths, project_id)?;
+    render_director_snapshot(app, paths, media_server, supervisor, controller, cfg,
+        project_id, shot_id, history_source, None).await
+}
+
+// A queued shot uses the submitted instructions, never a later edit. Resolve
+// continuity from the live previous shot, including takes from this same batch.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_director_snapshot(
+    app: &AppEventSink,
+    paths: &AppPaths,
+    media_server: &LocalMediaServer,
+    supervisor: &TelaSupervisor,
+    controller: &RenderController,
+    cfg: &AppConfig,
+    project_id: &str,
+    shot_id: &str,
+    history_source: &str,
+    snapshot: Option<DirectorProject>,
+) -> AppResult<DirectorProject> {
+    let mut project = store::get_project(paths, project_id)?;
+    if let Some(mut submitted) = snapshot {
+        let idx = project.shots.iter().position(|s| s.id == shot_id)
+            .ok_or_else(|| AppError::msg("排队的分镜已删除，请检查原项目"))?;
+        if submitted.id != project_id || submitted.shots.len() != 1 || submitted.shots[0].id != shot_id {
+            return Err(AppError::msg("任务与原项目或分镜不匹配，请重新提交"));
+        }
+        project.shots[idx] = submitted.shots.remove(0);
+        project.canvas = submitted.canvas;
+        project.pipeline = submitted.pipeline;
+        project.shared = submitted.shared;
+        project.source_timeline = submitted.source_timeline;
+        project.sync_to_audio = submitted.sync_to_audio;
+    }
     let shot_idx = project
         .shots
         .iter()
@@ -128,7 +165,10 @@ pub async fn render_director_shot_with_source(
         };
 
     let inv = scan_model_inventory(paths, cfg);
-    let compiled = compile_shot_video_request(
+    let pixel_engine = if shot.dub_mode { "" } else { project.pipeline.upscaler.as_str() };
+    let effective = crate::tela::supervisor::for_upscaler(cfg, pixel_engine);
+    let cfg = effective.as_ref();
+    let compiled = match compile_shot_video_request(
         paths,
         &project,
         shot_idx,
@@ -136,7 +176,15 @@ pub async fn render_director_shot_with_source(
         &cfg.quant_profile,
         prev_take_abs.as_deref().and_then(|p| p.to_str()),
         source_video_abs.as_deref().and_then(|p| p.to_str()),
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(tmp) = temp_slice_path {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+            return Err(err);
+        }
+    };
 
     // 计算当前渲染的「对比前原片」元数据（仅蒙版重绘 / 视频重绘 / 人物替换 / ControlNet 记录；纯文生/图生不设置）
     let mut compare_source_rel: Option<String> = None;
@@ -231,13 +279,16 @@ pub async fn render_director_shot_with_source(
         } else {
             None
         },
-        upscaler: if project.pipeline.preset == "master_vsr" {
-            Some("relayvsr".into())
-        } else if project.pipeline.upscaler != "none" {
-            Some(project.pipeline.upscaler.clone())
-        } else {
-            None
-        },
+        upscaler: compiled
+            .body
+            .get("options")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .find_map(|opt| opt.strip_prefix("upscaler="))
+                    .map(str::to_string)
+            }),
     };
 
     let _gpu_guard = controller
@@ -328,6 +379,8 @@ pub async fn upscale_shot_take_with_source(
     }
     let inv = scan_model_inventory(paths, cfg);
     let up_name = validate_upscaler_ready(&inv, upscaler)?;
+    let effective = crate::tela::supervisor::for_upscaler(cfg, &up_name);
+    let cfg = effective.as_ref();
     let scale_label = if up_name.to_ascii_lowercase().contains("x4") {
         "4x"
     } else {
@@ -586,4 +639,3 @@ async fn submit_and_collect_director_video(
 
     Ok(updated)
 }
-

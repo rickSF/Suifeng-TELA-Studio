@@ -1,7 +1,10 @@
+import { CloudSettings } from '@/features/kit/CloudProviders'
+import { isCloud, isXgcClient } from '@/shared/lib/compute'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useRef, useState } from 'react'
 import {
   IconCheck,
+  IconCloud,
   IconCopy,
   IconCpu,
   IconFolderOpen,
@@ -33,7 +36,7 @@ interface Props {
   onSetTheme: (mode: ThemeMode) => void
 }
 
-type SettingsAnchor = 'appearance' | 'performance' | 'mcp' | 'storage' | 'diagnostics' | 'licenses'
+type SettingsAnchor = 'xgc' | 'appearance' | 'performance' | 'mcp' | 'storage' | 'diagnostics' | 'licenses'
 
 const ANCHOR_ITEMS: Array<{
   key: SettingsAnchor
@@ -42,6 +45,7 @@ const ANCHOR_ITEMS: Array<{
   icon: React.ReactNode
 }> = [
   { key: 'appearance', label: '外观与通用', desc: '深浅主题与下载源', icon: <IconPalette className="size-4.5" /> },
+  ...(isXgcClient() ? [{ key: 'xgc' as const, label: '云端算力', desc: '仙宫云与晨羽智云', icon: <IconCloud className="size-4.5" /> }] : []),
   { key: 'performance', label: '显存与性能', desc: 'VRAM 预算与量化精度', icon: <IconCpu className="size-4.5" /> },
   { key: 'mcp', label: 'MCP 服务', desc: '开放导演台给外部 AI', icon: <IconPlugConnected className="size-4.5" /> },
   { key: 'storage', label: '存储与目录', desc: '便携隔离路径管理', icon: <IconFolderOpen className="size-4.5" /> },
@@ -66,6 +70,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const sectionRefs = useRef<Record<SettingsAnchor, HTMLElement | null>>({
     appearance: null,
+    xgc: null,
     performance: null,
     mcp: null,
     storage: null,
@@ -81,6 +86,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
   const [videoVaePrecision, setVideoVaePrecision] = useState(config?.videoVaePrecision || 'auto')
   const [idleUnload, setIdleUnload] = useState(String(config?.idleUnloadSeconds ?? 300))
   const [saving, setSaving] = useState(false)
+  const [engineBusy, setEngineBusy] = useState(false)
   const [licenses, setLicenses] = useState<LicenseBundle | null>(null)
   const [licenseTab, setLicenseTab] = useState<'tela' | 'third'>('tela')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -179,13 +185,27 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
         },
         { skipEngineRestart: true }
       )
-      const engine = await telaApi.engineRestart()
-      useStudioStore.setState({ engine })
-      pushToast('success', '硬件性能配置已保存并热重启生效')
+      if (doctor?.ok || engine?.running) {
+        const nextEngine = await telaApi.engineRestart()
+        useStudioStore.setState({ engine: nextEngine })
+        pushToast('success', '硬件性能配置已保存并热重启生效')
+      } else {
+        pushToast('success', '硬件性能配置已保存，配置核心模型后将自动生效')
+      }
     } catch (err) {
       pushToast('error', String(err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleEngineAction = async (fn: () => Promise<void>) => {
+    if (engineBusy) return
+    setEngineBusy(true)
+    try {
+      await fn()
+    } finally {
+      setEngineBusy(false)
     }
   }
 
@@ -197,7 +217,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
       }
       setCopiedKey(key)
       pushToast('success', '已复制到剪贴板')
-      setTimeout(() => setCopiedKey(null), 1600)
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600)
     })
   }
 
@@ -238,7 +258,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
               {!isDesktop
                 ? '云端 WebUI 模式'
                 : paths?.portable
-                  ? '便携模式 · 零 C 盘写入'
+                  ? '便携模式 · 本地配置'
                   : '开发模式 · 本地配置'}
             </p>
           </div>
@@ -380,9 +400,13 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                 </div>
                 <Select
                   value={config?.downloadMirror || 'modelscope'}
-                  onValueChange={(v) => {
-                    void saveConfig({ downloadMirror: v })
-                    pushToast('success', '默认下载源已更新')
+                  onValueChange={async (v) => {
+                    try {
+                      await saveConfig({ downloadMirror: v })
+                      pushToast('success', '默认下载源已更新')
+                    } catch (err) {
+                      pushToast('error', `更新下载源失败：${String(err).replace(/^Error:\s*/, '')}`)
+                    }
                   }}
                 >
                   <SelectTrigger className="w-56">
@@ -399,6 +423,16 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
               </CardContent>
             </Card>
           </section>
+
+          {isXgcClient() && <section ref={el => { sectionRefs.current.xgc = el }}>
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><IconCloud className="size-5" />云端算力</CardTitle>
+                <CardDescription>选择平台。各平台独立保存凭据，切换平台不会自动购买算力。</CardDescription>
+              </CardHeader>
+              <CardContent><CloudSettings /></CardContent>
+            </Card>
+          </section>}
 
           {/* 2. 显存与性能 */}
           <section
@@ -449,7 +483,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                   <div>
                     <div className="text-[14.5px] font-semibold text-foreground">推理量化精度</div>
                     <div className="mt-0.5 text-xs text-muted-foreground">
-                      默认自动匹配权重文件；RTX 50 系支持原生 NVFP4 加速
+                      默认自动匹配权重。RTX 50 系支持 NVFP4。使用 INT4 或 NVFP4 时，RelayVSR 放大任务自动使用 INT8，保留全局设置。
                     </div>
                   </div>
                   <Select value={quantProfile} onValueChange={setQuantProfile}>
@@ -575,7 +609,7 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
               sectionRefs.current.mcp = el
             }}
           >
-            <McpSettingsSection />
+            {isCloud() ? <p className="text-sm text-muted-foreground">云端算力连接期间不开放 MCP 管理。</p> : <McpSettingsSection />}
           </section>
 
           {/* 4. 存储与目录 */}
@@ -768,23 +802,42 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
                   <div className="flex flex-wrap items-center gap-2">
                     {engine?.running ? (
                       <>
-                        <Button variant="secondary" size="sm" onClick={() => void freeVram()}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(freeVram)}
+                        >
                           <IconTrash />
                           释放显存
                         </Button>
-                        <Button variant="secondary" size="sm" onClick={() => void restartEngine()}>
-                          <IconRefresh />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(restartEngine)}
+                        >
+                          <IconRefresh className={cn(engineBusy && 'animate-spin')} />
                           热重启
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => void stopEngine()}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={engineBusy}
+                          onClick={() => void handleEngineAction(stopEngine)}
+                        >
                           <IconPlayerStop className="text-rose-500" />
                           停止
                         </Button>
                       </>
                     ) : (
-                      <Button size="sm" onClick={() => void startEngine()}>
-                        <IconPlayerPlay />
-                        启动引擎
+                      <Button
+                        size="sm"
+                        disabled={engineBusy}
+                        onClick={() => void handleEngineAction(startEngine)}
+                      >
+                        {engineBusy ? <IconRefresh className="animate-spin" /> : <IconPlayerPlay />}
+                        {engineBusy ? '启动中…' : '启动引擎'}
                       </Button>
                     )}
                   </div>

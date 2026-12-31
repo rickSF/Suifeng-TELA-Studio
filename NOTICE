@@ -8,7 +8,8 @@ Project: https://github.com/rickSF/Suifeng-TELA-Studio
 The original Apache License, Version 2.0 is retained in LICENSE.
 Changes include model discovery, portable layout compatibility, tutorial
 links, prompt tools, voice and subtitle workflows, director MV projects,
-generation history and navigation. See CHANGELOG.md and the Git history.
+generation history, navigation, authenticated workspace switching,
+project transfer and verified media retrieval. See CHANGELOG.md and the Git history.
 
 Acknowledgements
 SmartRick and the TelaStudio contributors — desktop and Web workbench

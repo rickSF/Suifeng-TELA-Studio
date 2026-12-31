@@ -2,6 +2,10 @@
 
 ## 代码和基线
 
+当前本机三端维护线为 `maintenance/v12`，基准标签为 `v1.0.0`。此隔离仓库不配置外部推送地址。历史分支和远程约定仅用于识别来源。详见 [三端版本流程](../cloud/README.md)。
+
+每批只在新开发分支执行一次 `pnpm version:next`，用 `pnpm version:check` 检查。默认从 1.0.0 到 1.0.1。构建期间保留上一批的验收清单。待三端产物齐备，记录本轮应用提交与标签，再更新 `configs/versions.json`、模型摘要与 Windows 说明，执行 `python -B tests/check-source.py --history`。清单里的 `upstreamCommit` 是 Git 祖先，`integratedUpstreamCommit` 是后续按差异合入的上游快照。验证通过后才登记维护提交。镜像 ID 独立维护，禁止将镜像 ID 作为软件版本。
+
 - `src`、`packages` 和 `src-tauri` 是共用前端和桌面、Web 后端。`configs/versions.json` 记录当前运行版的源码提交及所依据的三个上游版本。文档或构建工具提交不自动修改运行版标识。
 - `origin` 指向自有仓库。`upstream` 只读跟踪 [SmartRick/TelaStudio](https://github.com/SmartRick/TelaStudio)。`main` 保存验收过的源码，`develop` 为开发基线，`custom/studio-kit` 保留迁移起点。按需建立 `feature/*`、`sync/*` 与 `release/*`。上游合并只在单独工作树进行，禁止把自有 main 当成第三方上游。
 - `pwsh -NoProfile -File scripts/check-upstreams.ps1` 只读三个上游，写本地 reports。退出码 0 表示一致，1 表示有差异，2 表示至少一项未知。评审模型格式、命令行、运行库和用户数据迁移后再升级。

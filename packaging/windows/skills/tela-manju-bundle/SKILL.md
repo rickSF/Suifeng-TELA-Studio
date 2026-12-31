@@ -5,7 +5,7 @@ description: 通过本机已解压的 tela 漫剧整合包（文件夹名通常�
 
 # tela 漫剧整合包调用
 
-随风 TELA Studio V11 采用 Studio 0.1.0 定制版和 tela 0.6.1。TelaDesktop 0.20.0 仅为功能对照基线。启动 `<包>\启动图形界面.bat` 进入 Studio。命令行使用 `<包>\tela.cmd`。
+随风 TELA Studio V12 的当前软件版本为 1.0.2，使用 tela 0.6.1。TelaDesktop 0.20.1 仅为功能对照基线。启动 `<包>\启动图形界面.bat` 进入 Studio。命令行使用 `<包>\tela.cmd`。
 模型根为 `<包>\models`，只附带 `vae_approx\taeh3_decoder_int8.safetensors`。先检查可用模型，缺项按需从界面夸克入口补充，模型中心也提供原有下载源。下文 `<包>` 表示整合包所在目录。
 
 ## 1. 确认整合包位置
@@ -128,3 +128,8 @@ file 'D:/work/out/shot_002.mp4'
 ## 8. 升级与维护
 
 核对 `versions.json`、`tela.cmd --version` 和 `doctor.bat`。升级前先备份项目与配置，参见 `references/release-sop.md`。
+
+
+在模型中心选择 ComfyUI 根目录或它的 models 目录。H3 的 32B 和 Ideogram 的 8B 文本编码器可分别放在 text_encoders 或 clip 下，支持子目录。主模型可放在 diffusion_models 或 unet 下。请保留权重原名和分类。遇到同名文件，先查本地再查共享目录，按分类顺序优先选择浅层副本。零字节文件和失效链接会跳过。嵌套附件可能改用命令行生成。
+音频创作和 LLM 推理在图片创作之后。配音与字幕中的音色设计可直接输入音色和试听文案，需要 Breeze TTS 2 权重与相应运行环境，仅供研究或非商业使用。主模型放在 llm 下独立目录，配套 mmproj 与所有分片放在一起。
+图片优化请核对原图、参考图及蒙版缩略图，返回结果应显示处理的图片数量。视频编辑工具采样首帧。若未确认处理全部图片，请核对算力端版本、素材和配套读图组件，勿套用旧结果。

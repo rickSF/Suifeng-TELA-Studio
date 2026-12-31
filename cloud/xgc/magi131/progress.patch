@@ -1,0 +1,42 @@
+--- a/native/src/models/magi2/pipeline.cpp
++++ b/native/src/models/magi2/pipeline.cpp
+@@ -1,2 +1,5 @@
++#include <ctime>
++#include <cstdio>
++#include <cstdlib>
+ #include "models/magi2/pipeline.h"
+
+@@ -715,4 +718,11 @@
+
+     const auto t_enc0 = Clock::now();
++    const bool progress_log = std::getenv("STUDIO_MAGI_PROGRESS") != nullptr;
++    auto studio_progress = [&](const char* phase, int step, int total) {
++      if (!progress_log) return;
++      std::fprintf(stderr, "\nMAGI_PROGRESS %s %d %d %lld\n", phase, step, total, static_cast<long long>(std::time(nullptr)));
++      std::fflush(stderr);
++    };
++    studio_progress("encode", 0, req.steps);
+     emit_progress(fn, ctx, TELA_STAGE_ENCODE_START, 0, 1);
+
+@@ -772,4 +782,5 @@
+     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 1, 1);
+
++    studio_progress("sample", 0, req.steps);
+     const auto t_sample0 = Clock::now();
+     const int n_ref_video =
+@@ -979,4 +990,5 @@
+       step_ms.push_back(elapsed_ms(t_sample0) -
+                         std::accumulate(step_ms.begin(), step_ms.end(), 0.0));
++      studio_progress("sample", step + 1, total_steps);
+       emit_progress(fn, ctx, TELA_STAGE_STEP_X0, step + 1, total_steps, cfg_.num_layers, cfg_.num_layers, req.width,
+                     req.height, lat_t);
+@@ -1028,7 +1040,9 @@
+     const auto t_dec0 = Clock::now();
+     if (is_decode_) {
++      studio_progress("decode", req.steps, req.steps);
+       emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+       decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
+                      passthrough_audio_rate, stage, d_vid_lat, d_aud_lat, res, stream);
++      studio_progress("save", req.steps, req.steps);
+       emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, 1, 1);
+     }

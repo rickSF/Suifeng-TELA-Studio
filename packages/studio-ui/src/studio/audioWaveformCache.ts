@@ -11,22 +11,54 @@ const TARGET_BUCKETS = 1200
 const peakCache = new Map<string, Float32Array>()
 const inFlight = new Map<string, Promise<Float32Array | null>>()
 
-let sharedDecodeCtx: AudioContext | null = null
+let fallbackDecodeCtx: AudioContext | null = null
+let closeIdleTimer: ReturnType<typeof setTimeout> | null = null
 
-function getDecodeContext(): AudioContext | null {
+function scheduleCloseFallbackCtx() {
+  if (closeIdleTimer) clearTimeout(closeIdleTimer)
+  closeIdleTimer = setTimeout(() => {
+    closeIdleTimer = null
+    if (inFlight.size > 0 || !fallbackDecodeCtx) return
+    const ctx = fallbackDecodeCtx
+    fallbackDecodeCtx = null
+    void ctx.close().catch(() => {})
+  }, 3000)
+}
+
+async function decodeAudioBuffer(buf: ArrayBuffer): Promise<AudioBuffer | null> {
   if (typeof window === 'undefined') return null
-  if (!sharedDecodeCtx) {
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext
+  if (OfflineCtx) {
+    try {
+      const offline = new OfflineCtx(1, 1, 44100)
+      return await offline.decodeAudioData(buf.slice(0))
+    } catch {
+      // fall through to short-lived AudioContext
+    }
+  }
+  if (!fallbackDecodeCtx) {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (!AudioCtx) return null
     try {
-      sharedDecodeCtx = new AudioCtx()
+      fallbackDecodeCtx = new AudioCtx()
     } catch {
       return null
     }
   }
-  return sharedDecodeCtx
+  if (closeIdleTimer) {
+    clearTimeout(closeIdleTimer)
+    closeIdleTimer = null
+  }
+  try {
+    return await fallbackDecodeCtx.decodeAudioData(buf.slice(0))
+  } finally {
+    scheduleCloseFallbackCtx()
+  }
 }
 
 function setCachedPeaks(url: string, data: Float32Array) {
@@ -46,14 +78,13 @@ async function decodeUrlPeaks(url: string): Promise<Float32Array | null> {
 
   const task = (async (): Promise<Float32Array | null> => {
     try {
-      const ctx = getDecodeContext()
-      if (!ctx) return null
       const res = await fetch(url)
       if (!res.ok) return null
       const buf = await res.arrayBuffer()
       if (buf.byteLength < 64) return null
 
-      const audioBuf = await ctx.decodeAudioData(buf.slice(0))
+      const audioBuf = await decodeAudioBuffer(buf)
+      if (!audioBuf) return null
       const channelCount = Math.max(1, audioBuf.numberOfChannels)
       const totalSamples = audioBuf.length
       if (totalSamples === 0) return null

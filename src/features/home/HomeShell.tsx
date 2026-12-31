@@ -1,3 +1,8 @@
+import { BRAND_CONFIG } from '@/shared/constants/brand'
+import { QueueView } from './QueueView'
+import { useQueue, countQueue, current, liveFor } from '@/stores/renderQueue'
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
+import { ProfessionalView } from './ProfessionalView'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import {
@@ -8,6 +13,7 @@ import {
   IconCpu,
   IconFolderOpen,
   IconHistory,
+  IconListDetails,
   IconInfoCircle,
   IconMicrophone,
   IconMovie,
@@ -23,6 +29,8 @@ import { VramGaugePill } from '@/components/studio/VramGaugePill'
 import { WindowControls } from '@/components/studio/WindowControls'
 import { ProjectsHomeView } from '@/features/home/ProjectsHomeView'
 import { CreateProjectDialog } from '@/features/home/CreateProjectDialog'
+import { SlidersHorizontal, Wrench } from 'lucide-react'
+import { CreativeTools } from '@/features/tools/CreativeTools'
 import { QuickCreateView } from '@/features/quick/QuickCreateView'
 import { GenerationHistoryView } from '@/features/history/GenerationHistoryView'
 import { ModelCenterView } from '@/features/models/ModelCenterView'
@@ -45,8 +53,11 @@ interface Props {
 const SECTION_LABELS: Record<HomeSection, string> = {
   projects: '项目工作空间',
   quick: '快速创作工作坊',
+  professional: '专业创作',
+  tools: '创作工具',
   audio: '配音与字幕',
   mv: 'AI 导演 MV',
+  queue: '任务队列',
   history: '生成历史',
   models: '模型中心',
   settings: '系统设置',
@@ -61,6 +72,10 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   const doctor = useStudioStore((s) => s.doctor)
   const engine = useStudioStore((s) => s.engine)
   const liveJobs = useStudioStore((s) => s.liveJobs)
+  const queued = useQueue(countQueue)
+  const active = useQueue(current)
+  const paused = useQueue(s => s.paused)
+  const progress = liveFor(active, liveJobs)
   const paths = useStudioStore((s) => s.paths)
   const importProjectPackAndOpen = useStudioStore((s) => s.importProjectPackAndOpen)
   const pushToast = useStudioStore((s) => s.pushToast)
@@ -73,6 +88,18 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+        const target = e.target as HTMLElement | null
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target?.isContentEditable ||
+          document.querySelector(
+            '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
+          )
+        ) {
+          return
+        }
         e.preventDefault()
         setCreateTpl(undefined)
         setCreateOpen(true)
@@ -108,6 +135,12 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
       icon: <IconBolt className="size-5" />
     },
     {
+      key: 'professional', label: '专业创作', icon: <SlidersHorizontal className="size-5" />
+    },
+    {
+      key: 'tools', label: '创作工具', icon: <Wrench className="size-5" />
+    },
+    {
       key: 'audio',
       label: SECTION_LABELS.audio,
       icon: <IconMicrophone className="size-5" />
@@ -116,6 +149,12 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
       key: 'mv',
       label: SECTION_LABELS.mv,
       icon: <IconMusic className="size-5" />
+    },
+    {
+      key: 'queue',
+      label: '任务队列',
+      icon: <IconListDetails className="size-5" />,
+      badge: queued || undefined
     },
     {
       key: 'history',
@@ -157,6 +196,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
             </svg>
           </div>
           <span className="text-base font-bold tracking-tight text-foreground">TELA Studio</span>
+          <span title={`桌面端版本 ${BRAND_CONFIG.appVersion}`} className="rounded-md bg-blue-500/10 px-2 py-0.5 text-xs font-semibold text-[var(--studio-accent)]">V13 · {BRAND_CONFIG.appVersion}</span>
           <span className="h-4.5 w-px bg-[var(--studio-border)] hidden sm:block" />
           <span className="text-sm font-medium text-muted-foreground hidden sm:inline">
             {SECTION_LABELS[homeSection]}
@@ -166,6 +206,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         <div data-tauri-drag-region className="h-full flex-1 min-w-4" />
 
         <div className="flex items-center gap-2 shrink-0">
+          <ComputeButton />
           <VramGaugePill />
           <WindowControls theme={theme} onToggleTheme={onToggleTheme} />
         </div>
@@ -173,10 +214,10 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
 
       {/* 主界面主体：左侧导航栏 + 右侧内容画布 */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <aside className="flex w-64 shrink-0 flex-col justify-between gap-4 overflow-y-auto border-r border-[var(--studio-border)] bg-[var(--studio-surface)] p-4">
-          <div className="flex flex-col gap-5">
+        <aside className="flex w-56 xl:w-60 shrink-0 flex-col gap-3 overflow-hidden border-r border-[var(--studio-border)] bg-[var(--studio-surface)] p-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
             {/* 核心创作按钮 */}
-            <div className="flex flex-col gap-2">
+            <div className="flex shrink-0 flex-col gap-1.5">
               <Button size="lg" className="w-full" onClick={() => openCreateDialog()}>
                 <IconPlus className="size-5" />
                 新建项目
@@ -193,17 +234,20 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
             </div>
 
             {/* 导航菜单 */}
-            <nav className="flex flex-col gap-1.5">
+            <nav aria-label="主导航" className="flex flex-col gap-0.5">
               {navItems.map((item) => {
                 const active = homeSection === item.key
+                const group = item.key === 'projects' ? '创作' : item.key === 'queue' ? '任务与记录' : item.key === 'models' ? '管理' : ''
                 return (
+                  <React.Fragment key={item.key}>
+                  {group && <p className={cn('px-3 pb-1 text-[11px] font-semibold tracking-wider text-muted-foreground/85',
+                    item.key !== 'projects' && 'mt-2 border-t border-[var(--studio-border)] pt-2')}>{group}</p>}
                   <button
-                    key={item.key}
                     aria-current={active ? 'page' : undefined}
                     type="button"
                     onClick={() => setHomeSection(item.key)}
                     className={cn(
-                      'flex h-11.5 w-full items-center justify-between rounded-xl px-3.5 text-[15px] font-medium transition-colors cursor-pointer',
+                      'flex h-9 [@media(min-height:850px)]:h-10 w-full items-center justify-between rounded-lg px-3 text-sm font-medium transition-colors cursor-pointer',
                       active
                         ? 'bg-[var(--studio-surface-2)] text-foreground font-semibold shadow-[inset_0_0_0_1px_var(--studio-border)]'
                         : 'text-muted-foreground hover:bg-[var(--studio-surface-2)]/60 hover:text-foreground'
@@ -218,17 +262,30 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
                     {item.warn ? (
                       <span className="size-2 rounded-full bg-amber-500" />
                     ) : item.badge !== undefined ? (
-                      <span className="rounded-full bg-[var(--studio-surface-3)] px-2 py-0.5 text-xs font-semibold tabular-nums text-muted-foreground">
+                      <span className={cn('min-w-5 rounded-full px-1.5 py-0.5 text-center text-xs font-semibold tabular-nums',
+                        item.key === 'queue' ? paused ? 'bg-amber-500/15 text-amber-600' : 'bg-[var(--studio-accent)] text-white'
+                          : 'bg-[var(--studio-surface-3)] text-muted-foreground')}>
                         {item.badge}
                       </span>
                     ) : null}
                   </button>
+                  {item.key === 'queue' && queued > 0 && (
+                    <button type="button" onClick={() => setHomeSection('queue')}
+                      className="mx-3 mb-1 flex items-center gap-2 pl-8 text-[11px] tabular-nums text-muted-foreground">
+                      <span>{active ? (progress ? progress.progress + '%' : '准备中') : paused ? '已暂停' : '等待中'}</span>
+                      <span className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--studio-surface-3)]">
+                        <span className="block h-full rounded-full bg-[var(--studio-accent)] transition-all" style={{ width: (progress?.progress ?? 0) + '%' }} />
+                      </span>
+                      <span>{paused && active ? '后续暂停' : '等候 ' + (queued - Number(!!active))}</span>
+                    </button>
+                  )}
+                  </React.Fragment>
                 )
               })}
             </nav>
 
             {/* 整合包增强入口：教程 */}
-            <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-3">
+            <div className="flex flex-col gap-1 border-t border-[var(--studio-border)] pt-1">
               <button
                 type="button"
                 onClick={() => setTutorialsOpen(true)}
@@ -244,7 +301,7 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
           </div>
 
           {/* 底部本机算力卡片 */}
-          <div className="flex flex-col gap-2.5 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/55 p-3.5">
+          <div className="flex shrink-0 flex-col gap-2 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/55 p-3">
             <div className="flex items-center justify-between gap-2">
               <span className="flex items-center gap-2 min-w-0 text-[13px] font-semibold text-foreground">
                 <IconCpu className="size-4.5 shrink-0 text-[var(--studio-accent)]" />
@@ -319,8 +376,11 @@ export const HomeShell: React.FC<Props> = ({ theme, onSetTheme, onToggleTheme })
         {/* 主内容视图 */}
         <main className="flex min-w-0 flex-1 overflow-hidden">
           {homeSection === 'projects' && <ProjectsHomeView onOpenCreateDialog={openCreateDialog} />}
+          {homeSection === 'tools' && <CreativeTools onNew={()=>openCreateDialog()} onHelp={()=>setTutorialsOpen(true)} />}
           {homeSection === 'quick' && <QuickCreateView />}
+          {homeSection === 'professional' && <ProfessionalView />}
           <StudioMediaView section={homeSection} />
+          {homeSection === 'queue' && <QueueView />}
           {homeSection === 'history' && <GenerationHistoryView />}
           {homeSection === 'models' && <ModelCenterView />}
           {homeSection === 'settings' && <SettingsView theme={theme} onSetTheme={onSetTheme} />}

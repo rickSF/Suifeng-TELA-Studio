@@ -169,7 +169,13 @@ impl McpService {
             if let Some(tx) = handle.shutdown_tx.take() {
                 let _ = tx.send(());
             }
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.join).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle.join)
+                .await
+                .is_err()
+            {
+                handle.join.abort();
+                let _ = handle.join.await;
+            }
         }
     }
 
@@ -212,7 +218,9 @@ impl McpService {
     }
 
     pub async fn set_access_mode(&self, mode: &str) -> AppResult<McpStatus> {
-        let norm = McpAccessMode::from_str(mode).as_str().to_string();
+        let parsed = McpAccessMode::parse_strict(mode)
+            .ok_or_else(|| AppError::msg(format!("无效的 MCP 访问模式: {mode}（仅支持 read_only / full）")))?;
+        let norm = parsed.as_str().to_string();
         {
             let mut cfg = self.ctx.config.write().await;
             cfg.mcp.access_mode = norm;

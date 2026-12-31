@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   IconAdjustments,
   IconBolt,
@@ -37,6 +37,76 @@ const VALID_SAMPLERS = new Set([
   'euler_ancestral',
   'res_multistep'
 ])
+
+/** 允许清空重输并在失焦/回车时严格钳制上下限的数值输入框 */
+const ClampedNumberInput: React.FC<{
+  value: number
+  min: number
+  max: number
+  step?: number
+  integer?: boolean
+  disabled?: boolean
+  onCommit: (val: number) => void
+  className?: string
+}> = ({ value, min, max, step = 1, integer = false, disabled = false, onCommit, className }) => {
+  const [draft, setDraft] = useState(String(value))
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    if (!focused) setDraft(String(value))
+  }, [value, focused])
+
+  const commit = (rawStr: string) => {
+    const trimmed = rawStr.trim()
+    if (!trimmed) {
+      setDraft(String(value))
+      return
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value))
+      return
+    }
+    const clamped = Math.max(min, Math.min(max, integer ? Math.round(parsed) : Number(parsed.toFixed(2))))
+    setDraft(String(clamped))
+    if (clamped !== value) onCommit(clamped)
+  }
+
+  return (
+    <Input
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      disabled={disabled}
+      value={focused ? draft : String(value)}
+      onFocus={() => {
+        setFocused(true)
+        setDraft(String(value))
+      }}
+      onChange={(e) => {
+        const raw = e.target.value
+        setDraft(raw)
+        const trimmed = raw.trim()
+        if (!trimmed) return
+        const parsed = Number(trimmed)
+        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          onCommit(integer ? Math.round(parsed) : Number(parsed.toFixed(2)))
+        }
+      }}
+      onBlur={() => {
+        setFocused(false)
+        commit(draft)
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur()
+        }
+      }}
+      className={className}
+    />
+  )
+}
 
 /**
  * 居中弹窗式高级渲染参数面板（不遮挡镜头检视器）。
@@ -162,25 +232,24 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
             <div className="grid grid-cols-2 gap-3">
               <label className="flex flex-col gap-1.5">
                 <span className="text-[13px] font-medium text-foreground">采样步数</span>
-                <Input
-                  type="number"
+                <ClampedNumberInput
                   min={2}
                   max={50}
+                  integer
                   value={pipe.steps}
-                  onChange={(e) => patchPipe({ steps: Math.max(2, Number(e.target.value) || 6) })}
+                  onCommit={(v) => patchPipe({ steps: v })}
                   className="tabular-nums"
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-[13px] font-medium text-foreground">引导强度 (CFG)</span>
-                <Input
-                  type="number"
+                <ClampedNumberInput
                   step={0.5}
                   min={1}
                   max={12}
                   disabled={pipe.useTurboLora}
                   value={pipe.useTurboLora ? 1.0 : pipe.cfg}
-                  onChange={(e) => patchPipe({ cfg: Math.max(1, Number(e.target.value) || 1.0) })}
+                  onCommit={(v) => patchPipe({ cfg: v })}
                   className="tabular-nums"
                 />
               </label>
@@ -286,9 +355,18 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
                     <span className="text-xs text-muted-foreground">极速加速引擎</span>
                     <Select
                       value={pipe.turboEngine || 'auto'}
-                      onValueChange={(v) =>
-                        patchPipe({ turboEngine: v as NonNullable<typeof pipe.turboEngine> })
-                      }
+                      onValueChange={(v) => {
+                        const eng = v as NonNullable<typeof pipe.turboEngine>
+                        const recSteps =
+                          eng === 'pih3_2step'
+                            ? 2
+                            : eng === 'pih3_4step' || eng === 'anyflow2'
+                              ? 4
+                              : eng === 'fasth3'
+                                ? 8
+                                : 6
+                        patchPipe({ turboEngine: eng, steps: recSteps })
+                      }}
                     >
                       <SelectTrigger className="h-8.5 text-[13px]">
                         <SelectValue />
@@ -496,23 +574,23 @@ export const DirectorAdvancedSheet: React.FC<Props> = ({ open, onOpenChange, onR
             <div className="grid grid-cols-2 gap-3">
               <label className="flex flex-col gap-1.5">
                 <span className="text-[13px] font-medium text-foreground">单窗帧数（0=自动）</span>
-                <Input
-                  type="number"
+                <ClampedNumberInput
                   min={0}
                   max={362}
+                  integer
                   value={pipe.windowFrames}
-                  onChange={(e) => patchPipe({ windowFrames: Math.max(0, Number(e.target.value) || 0) })}
+                  onCommit={(v) => patchPipe({ windowFrames: v })}
                   className="tabular-nums"
                 />
               </label>
               <label className="flex flex-col gap-1.5">
                 <span className="text-[13px] font-medium text-foreground">窗口重叠帧</span>
-                <Input
-                  type="number"
+                <ClampedNumberInput
                   min={0}
                   max={60}
+                  integer
                   value={pipe.windowOverlap}
-                  onChange={(e) => patchPipe({ windowOverlap: Math.max(0, Number(e.target.value) || 0) })}
+                  onCommit={(v) => patchPipe({ windowOverlap: v })}
                   className="tabular-nums"
                 />
               </label>

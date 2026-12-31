@@ -117,7 +117,7 @@ export const StudioImage: React.FC<StudioImageProps> = ({
         onLoad?.(e)
       }}
       onError={(e) => {
-        if (!usedFallback && fallbackSrc && fallbackSrc !== src) {
+        if (!usedFallback && src && fallbackSrc && fallbackSrc !== src) {
           setUsedFallback(true)
           return
         }

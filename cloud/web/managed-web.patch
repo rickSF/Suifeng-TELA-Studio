@@ -1,0 +1,240 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 99517ab..5ff065f 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,11 +1,10 @@
+ import { ComputeButton, ComputeDialog } from '@/features/kit/ComputeSwitch'
+ // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+ import React, { useEffect, useState } from 'react'
+-import { AlertTriangle, Loader2, Lock, RefreshCw } from 'lucide-react'
++import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react'
+ import { TooltipProvider } from '@/components/ui/popover'
+ import { StudioToaster } from '@/components/ui/sonner'
+ import { Button } from '@/components/ui/button'
+-import { Input } from '@/components/ui/input'
+ import { MediaLightbox } from '@pixlab-studio/studio'
+ import { StudioTitlebar } from '@/components/studio/StudioTitlebar'
+ import { HomeShell } from '@/features/home/HomeShell'
+@@ -14,8 +13,7 @@ import { DirectorStudioView } from '@/features/director/DirectorStudioView'
+ import { OnboardingModal } from '@/features/onboarding/OnboardingModal'
+ import { useTheme } from '@/hooks/useTheme'
+ import { subscribeStudioRoute } from '@/shared/lib/studioRouter'
+-import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+-import { isXgcWebCode, xgcWebCodePage } from '@/shared/lib/xgcWebLogin'
++import { reconnectSseIfNeeded } from '@/shared/lib/telaBridge'
+ import { useStudioStore } from '@/stores/useStudioStore'
+ 
+ export const App: React.FC = () => {
+@@ -38,58 +36,30 @@ export const App: React.FC = () => {
+   )
+ 
+   const [advancedOpen, setAdvancedOpen] = useState(false)
+-  const [authChecked, setAuthChecked] = useState(isTauriRuntime())
+-  const [authLocked, setAuthLocked] = useState(false)
+-  const [passwordDraft, setPasswordDraft] = useState('')
+-  const [loginBusy, setLoginBusy] = useState(false)
+-  const [loginError, setLoginError] = useState<string | null>(null)
+-  const [codePage, setCodePage] = useState<string | null>(null)
+-
+-  useEffect(() => {
+-    if (!authLocked || isTauriRuntime()) return
+-    const controller = new AbortController()
+-    const timer = window.setTimeout(() => controller.abort(), 5000)
+-    void xgcWebCodePage(window.location.origin, controller.signal).then((url) => {
+-      if (!controller.signal.aborted) setCodePage(url)
+-    })
+-    return () => {
+-      window.clearTimeout(timer)
+-      controller.abort()
+-    }
+-  }, [authLocked])
+-
+-  useEffect(() => {
+-    const onAuthRequired = () => {
+-      setAuthChecked(true)
+-      setAuthLocked(true)
+-    }
+-    window.addEventListener('tela-auth-required', onAuthRequired)
+-    return () => window.removeEventListener('tela-auth-required', onAuthRequired)
+-  }, [])
+-
++  // This build is served only behind the two cloud portals. The launch module
++  // checks the cookie before loading React. Never replay an interrupted action.
++  const [authLocked, setAuthLocked] = useState(true)
+   useEffect(() => {
+     let cancelled = false
+-    const start = async () => {
+-      if (!isTauriRuntime()) {
+-        const st = await telaApi.getWebAuthStatus().catch(() => ({
+-          authRequired: false,
+-          authenticated: true
+-        }))
+-        if (cancelled) return
+-        setAuthChecked(true)
+-        if (st.authRequired && !st.authenticated) {
+-          setAuthLocked(true)
+-          return
+-        }
+-        setAuthLocked(false)
+-      }
+-      if (!cancelled) {
++    let started = false
++    const resume = () => {
++      if (cancelled || document.documentElement.dataset.suifengAuth !== 'verified') return
++      setAuthLocked(false)
++      if (!started) {
++        started = true
+         void bootstrap()
++      } else {
++        reconnectSseIfNeeded()
+       }
+     }
+-    void start()
++    const lock = () => setAuthLocked(true)
++    window.addEventListener('suifeng-session-ready', resume)
++    window.addEventListener('suifeng-session-locked', lock)
++    queueMicrotask(resume)
+     return () => {
+       cancelled = true
++      window.removeEventListener('suifeng-session-ready', resume)
++      window.removeEventListener('suifeng-session-locked', lock)
+     }
+   }, [bootstrap])
+ 
+@@ -101,7 +71,7 @@ export const App: React.FC = () => {
+   }, [initialized, syncFromUrl])
+ 
+   useEffect(() => {
+-    if (authLocked || !authChecked) return
++    if (authLocked) return
+     const pollMs = gpuBusy ? 2500 : 5000
+     const tick = () => {
+       if (typeof document !== 'undefined' && document.hidden) return
+@@ -116,7 +86,7 @@ export const App: React.FC = () => {
+       clearInterval(timer)
+       document.removeEventListener('visibilitychange', onVis)
+     }
+-  }, [authLocked, authChecked, gpuBusy, refreshEngineStatus])
++  }, [authLocked, gpuBusy, refreshEngineStatus])
+ 
+   // 禁用默认右键菜单（保留 Radix 自定义 ContextMenu 与原生可编辑输入框右键菜单）
+   useEffect(() => {
+@@ -131,87 +101,12 @@ export const App: React.FC = () => {
+     return () => window.removeEventListener('contextmenu', onContextMenu)
+   }, [])
+ 
+-  const handleLoginSubmit = async (e: React.FormEvent) => {
+-    e.preventDefault()
+-    if (loginBusy || !passwordDraft.trim()) return
+-    if (codePage && !isXgcWebCode(passwordDraft)) {
+-      setLoginError('请填写本实例的一次性网页码，切勿输入仙宫云访问令牌。')
+-      setPasswordDraft('')
+-      return
+-    }
+-    setLoginBusy(true)
+-    setLoginError(null)
+-    try {
+-      await telaApi.webAuthLogin(passwordDraft.trim())
+-      setPasswordDraft('')
+-      setCodePage(null)
+-      setAuthLocked(false)
+-      void bootstrap()
+-    } catch (err) {
+-      if (codePage) setPasswordDraft('')
+-      setLoginError(codePage
+-        ? '验证未完成。请检查网络，重新领取本实例的网页码后再试。'
+-        : String(err).replace(/^Error:\s*/, ''))
+-    } finally {
+-      setLoginBusy(false)
+-    }
+-  }
+-
+   const inImmersiveProject = viewMode === 'project' && Boolean(activeProject)
+ 
+   return (
+     <TooltipProvider delayDuration={300}>
+       <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--studio-bg)] text-foreground">
+-        {authLocked ? (
+-          <div className="studio-stage-bg flex flex-1 items-center justify-center p-6">
+-            <form
+-              onSubmit={(e) => void handleLoginSubmit(e)}
+-              className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-6 shadow-xl"
+-            >
+-              <div className="flex items-center gap-3">
+-                <div className="flex size-11 items-center justify-center rounded-xl bg-[var(--studio-primary)] text-[var(--studio-primary-ink)]">
+-                  <Lock className="size-5" />
+-                </div>
+-                <div>
+-                  <h1 className="text-base font-bold text-foreground">TELA Studio</h1>
+-                  <p className="text-xs text-muted-foreground">{codePage ? '仙宫云 · 网页登录' : '输入访问密码解锁云端工作台'}</p>
+-                </div>
+-              </div>
+-
+-              {codePage && (
+-                <div className="space-y-2 text-sm">
+-                  <a href={codePage} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+-                    className="block rounded-lg border border-[var(--studio-border)] px-3 py-2 text-center font-medium hover:underline">
+-                    前往 Jupyter 领取一次性网页码 ↗
+-                  </a>
+-                  <p className="text-xs leading-5 text-muted-foreground">
+-                    首次使用请先从仙宫云控制台打开本机的 Jupyter。领码后回到这里，90 秒内粘贴使用。请勿填写平台令牌。
+-                  </p>
+-                </div>
+-              )}
+-              <Input
+-                autoFocus
+-                type="password"
+-                aria-label={codePage ? '一次性网页码' : '访问密码'}
+-                autoComplete={codePage ? 'one-time-code' : 'current-password'}
+-                value={passwordDraft}
+-                onChange={(e) => setPasswordDraft(e.target.value)}
+-                placeholder={codePage ? '粘贴一次性网页码' : '请输入访问密码'}
+-              />
+-
+-              {loginError && (
+-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+-                  {loginError}
+-                </div>
+-              )}
+-
+-              <Button type="submit" size="lg" disabled={loginBusy || !passwordDraft.trim()}>
+-                {loginBusy ? <Loader2 className="animate-spin" /> : null}
+-                {loginBusy ? '验证中…' : '解锁进入'}
+-              </Button>
+-            </form>
+-          </div>
+-        ) : !authChecked || (!initialized && !bootstrapError) ? (
++        {(!initialized && !bootstrapError) ? (
+           <div className="studio-stage-bg flex flex-1 flex-col items-center justify-center gap-3.5 text-muted-foreground">
+             <Loader2 className="size-7 animate-spin text-[var(--studio-accent)]" />
+             <div role="status" className="text-sm font-medium">
+@@ -255,8 +150,8 @@ export const App: React.FC = () => {
+           <HomeShell theme={theme} onSetTheme={setTheme} onToggleTheme={toggleTheme} />
+         )}
+ 
+-        {!authLocked && authChecked && initialized && <><MissingModelsBanner /><OnboardingModal /></>}
+-        {!authLocked && authChecked && <ComputeDialog />}
++        {!authLocked && initialized && <><MissingModelsBanner /><OnboardingModal /></>}
++        {!authLocked && <ComputeDialog />}
+         <MediaLightbox />
+         <StudioToaster theme={theme} />
+       </div>
+diff --git a/src/features/settings/SettingsView.tsx b/src/features/settings/SettingsView.tsx
+index dfd99d7..c12f524 100644
+--- a/src/features/settings/SettingsView.tsx
++++ b/src/features/settings/SettingsView.tsx
+@@ -294,6 +294,14 @@ export const SettingsView: React.FC<Props> = ({ theme, onSetTheme }) => {
+               )
+             })}
+           </nav>
++          {!isDesktop && (
++            <div className="mt-3 border-t border-[var(--studio-border)] px-2 pt-3">
++              <Button variant="secondary" size="sm" className="w-full" onClick={() => {
++                window.dispatchEvent(new Event('suifeng-portal-logout'))
++              }}>退出网页登录</Button>
++              <p className="mt-2 text-xs leading-5 text-muted-foreground">只退出此浏览器，云端实例仍会计费。</p>
++            </div>
++          )}
+         </aside>
+ 
+         {/* 右侧整体配置画布 */}

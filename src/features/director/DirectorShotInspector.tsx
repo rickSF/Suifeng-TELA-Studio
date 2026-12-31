@@ -1,3 +1,5 @@
+import { useQueue, pending } from '@/stores/renderQueue'
+import { queueFiles } from '@/shared/lib/queueFiles'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useMemo, useState } from 'react'
 import {
@@ -58,6 +60,14 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger
 } from '@/components/ui/menus'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
 import { buildMediaUrl, buildThumbUrl, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   AUTO_WINDOW_THRESHOLD_SEC,
@@ -78,7 +88,7 @@ import {
   snapMinimaxFrames
 } from '@/shared/lib/directorHelpers'
 import { DirectorMentionEditor } from '@/features/director/DirectorMentionEditor'
-import { useStudioStore } from '@/stores/useStudioStore'
+import { faceFixBlocker, useStudioStore } from '@/stores/useStudioStore'
 import type {
   DirectorAssetKind,
   DirectorAudioMode,
@@ -150,6 +160,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
   const goHome = useStudioStore((s) => s.goHome)
   const updateProject = useStudioStore((s) => s.updateProject)
   const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
+  const flushSave = useStudioStore((s) => s.flushSave)
   const requestInsertMention = useStudioStore((s) => s.requestInsertMention)
   const runShot = useStudioStore((s) => s.runShot)
   const pushToast = useStudioStore((s) => s.pushToast)
@@ -158,6 +169,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
   const [relaying, setRelaying] = useState(false)
   const [importingSource, setImportingSource] = useState(false)
   const [detectingScenes, setDetectingScenes] = useState(false)
+  const [confirmAutoSplitOpen, setConfirmAutoSplitOpen] = useState(false)
   const [detailRecord, setDetailRecord] = useState<GenerationRecord | null>(null)
   const [detailTake, setDetailTake] = useState<DirectorShotTake | null>(null)
   const [historyPicker, setHistoryPicker] = useState<{
@@ -248,15 +260,12 @@ export const DirectorShotInspector: React.FC<Props> = ({
     .filter((a) => a.activeNumber != null || a.scope === 'shot' || a.id === mvLead?.id)
     .map((a) => ({ kind: a.kind, slot: a.slotNumber, path: a.kind === 'image' ? a.relPath : undefined }))
 
-  const activeJob = liveJobs[shot.id]
+  const activeJob = liveJobs[shot.id]?.projectId === project.id ? liveJobs[shot.id] : undefined
   const isThisShotRunning = Boolean(
     activeJob &&
       (activeJob.status === 'queued' ||
         activeJob.status === 'in_progress' ||
         activeJob.status === 'saving')
-  )
-  const anyJobRunning = Object.values(liveJobs).some(
-    (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
   )
   const hasGeneratedTakes = shot.takes.length > 0
 
@@ -267,6 +276,9 @@ export const DirectorShotInspector: React.FC<Props> = ({
     prevShot && (prevShot.takes.length > 0 || prevShot.endFrame || prevShot.startFrame)
   )
   const sourceClip = project.sourceTimeline.clips[0] || null
+  const maskSource = shot.mode === 'v2v' || shot.mode === 'rv2v' || shot.dubMode ? sourceClip : null
+  const maskCanvas = shot.startFrame ? '首帧图' : maskSource ? '源视频' : activeTake ? '当前样片' : ''
+  const faceFixIssue = faceFixBlocker(shot, project)
 
   const keyframeModeBadge = shot.endFrame
     ? '首尾帧过渡'
@@ -283,7 +295,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
       : '',
     shot.controlRelPath ? 'ControlNet' : '',
     shot.refmodId ? '角色卡' : '',
-    shot.maskRelPath ? '蒙版' : '',
+    shot.facefix ? (faceFixIssue ? '人脸精修待处理' : '人脸精修') : shot.maskRelPath ? '蒙版' : '',
     shot.loras.length ? `${shot.loras.length} LoRA` : ''
   ]
     .filter(Boolean)
@@ -301,6 +313,11 @@ export const DirectorShotInspector: React.FC<Props> = ({
   }
 
   const handleRunThisShot = () => {
+    if (shot.facefix && faceFixIssue) {
+      setShowMoreOptions(true)
+      pushToast('error', faceFixIssue)
+      return
+    }
     if (doctor && !doctor.inventory.videoReady) {
       pushToast('error', '请先在「模型中心」安装或关联视频核心模型')
       void goHome('models')
@@ -309,12 +326,28 @@ export const DirectorShotInspector: React.FC<Props> = ({
     void runShot(shot.id)
   }
 
+  const updateShotById = (
+    projectId: string,
+    shotId: string,
+    updater: (shot: DirectorShot) => DirectorShot
+  ) => {
+    updateProject((p) => {
+      if (p.id !== projectId) return p
+      return {
+        ...p,
+        shots: p.shots.map((s) => (s.id === shotId ? updater(s) : s))
+      }
+    })
+  }
+
   const handlePickFrame = async (field: 'startFrame' | 'endFrame') => {
+    const targetProjectId = project.id
+    const targetShotId = shot.id
     const files = await telaApi.pickMediaFiles('image', false)
     if (!files.length) return
     try {
-      const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
-      updateActiveShot((s) => {
+      const res = await telaApi.importProjectMedia(targetProjectId, files[0], 'image')
+      updateShotById(targetProjectId, targetShotId, (s) => {
         const patch = { [field]: res.media } as Pick<DirectorShot, 'startFrame' | 'endFrame'>
         return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
       })
@@ -326,10 +359,14 @@ export const DirectorShotInspector: React.FC<Props> = ({
   const handleHistoryPicked = async (picked: HistoryAssetItem[]) => {
     if (!historyPicker || !picked.length) return
     const target = historyPicker.target
+    const targetProjectId = project.id
+    const targetShotId = shot.id
+    const videoEditAtStart = isVideoEditTab
+
     if (target === 'startFrame' || target === 'endFrame') {
       try {
-        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, 'image')
-        updateActiveShot((s) => {
+        const res = await telaApi.importProjectMediaFromRel(targetProjectId, picked[0].relPath, 'image')
+        updateShotById(targetProjectId, targetShotId, (s) => {
           const patch = { [target]: res.media } as Pick<DirectorShot, 'startFrame' | 'endFrame'>
           return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
         })
@@ -341,8 +378,8 @@ export const DirectorShotInspector: React.FC<Props> = ({
     }
     if (target === 'remakePin') {
       try {
-        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, 'image')
-        updateActiveShot((s) => ({
+        const res = await telaApi.importProjectMediaFromRel(targetProjectId, picked[0].relPath, 'image')
+        updateShotById(targetProjectId, targetShotId, (s) => ({
           ...s,
           remakePins: [
             ...s.remakePins,
@@ -358,12 +395,9 @@ export const DirectorShotInspector: React.FC<Props> = ({
     if (target === 'sourceVideo') {
       setImportingSource(true)
       try {
-        const clip = await telaApi.importSourceClipFromRel(project.id, picked[0].relPath)
+        const clip = await telaApi.importSourceClipFromRel(targetProjectId, picked[0].relPath)
         updateProject(
-          (p) => ({
-            ...p,
-            sourceTimeline: { clips: [clip] }
-          }),
+          (p) => (p.id === targetProjectId ? { ...p, sourceTimeline: { clips: [clip] } } : p),
           true
         )
         pushToast('success', `已从历史素材载入源视频（${clip.durationSec.toFixed(1)}s）`)
@@ -377,8 +411,8 @@ export const DirectorShotInspector: React.FC<Props> = ({
     if (target === 'control') {
       try {
         const kind = picked[0].mediaType === 'video' ? 'video' : 'image'
-        const res = await telaApi.importProjectMediaFromRel(project.id, picked[0].relPath, kind)
-        updateActiveShot((s) => ({
+        const res = await telaApi.importProjectMediaFromRel(targetProjectId, picked[0].relPath, kind)
+        updateShotById(targetProjectId, targetShotId, (s) => ({
           ...s,
           controlRelPath: res.media.relPath,
           controlStrength: s.controlStrength ?? 0.85
@@ -389,26 +423,36 @@ export const DirectorShotInspector: React.FC<Props> = ({
       }
       return
     }
-    // omni refs
+    // omni refs：按最新工程与目标分镜计算剩余配额与不冲突槽位，避免切镜或并发编辑被旧快照覆盖
     const byKind: Record<DirectorAssetKind, HistoryAssetItem[]> = { image: [], video: [], audio: [] }
     for (const it of picked) byKind[it.mediaType].push(it)
     let totalAdded = 0
     for (const kind of ['image', 'video', 'audio'] as const) {
       const list = byKind[kind]
       if (!list.length) continue
-      const quota = refUsage[kind]
+      const latestProj = useStudioStore.getState().activeProject
+      if (!latestProj || latestProj.id !== targetProjectId) break
+      const targetShot = latestProj.shots.find((s) => s.id === targetShotId)
+      if (!targetShot) break
+      const quota = getShotActiveRefUsage(latestProj, targetShot)[kind]
       if (quota.remaining <= 0) continue
       const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-      const nextList = [...shot[listKey]]
+      const newlyAdded: DirectorShot['refs'] = []
       let rem = quota.remaining
-      let added = 0
       for (const it of list) {
         if (rem <= 0) break
         try {
-          const res = await telaApi.importProjectMediaFromRel(project.id, it.relPath, kind)
-          const slotIndex = getNextSlotIndexForProject(project, kind, nextList)
+          const res = await telaApi.importProjectMediaFromRel(targetProjectId, it.relPath, kind)
+          const freshProj = useStudioStore.getState().activeProject
+          if (!freshProj || freshProj.id !== targetProjectId) break
+          const freshShot = freshProj.shots.find((s) => s.id === targetShotId)
+          if (!freshShot) break
+          const slotIndex = getNextSlotIndexForProject(freshProj, kind, [
+            ...freshShot[listKey],
+            ...newlyAdded
+          ])
           const rawName = (it.filename || res.media.originalName || '').replace(/\.[^.]+$/, '')
-          nextList.push({
+          newlyAdded.push({
             id: createAssetId(),
             kind,
             slotIndex,
@@ -420,17 +464,16 @@ export const DirectorShotInspector: React.FC<Props> = ({
             thumbRelPath: res.thumbRelPath
           })
           rem -= 1
-          added += 1
           totalAdded += 1
         } catch (err) {
           pushToast('error', String(err))
         }
       }
-      if (added > 0) {
-        updateActiveShot((s) => ({
+      if (newlyAdded.length > 0) {
+        updateShotById(targetProjectId, targetShotId, (s) => ({
           ...s,
-          [listKey]: nextList,
-          mode: isVideoEditTab ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
+          [listKey]: [...s[listKey], ...newlyAdded],
+          mode: videoEditAtStart ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
         }))
       }
     }
@@ -455,14 +498,16 @@ export const DirectorShotInspector: React.FC<Props> = ({
 
   const handleGrabPrevLastFrame = async () => {
     if (!prevShot) return
+    const targetProjectId = project.id
+    const targetShotId = shot.id
     const prevActive = getActiveShotTake(prevShot)
     if (prevActive) {
       setRelaying(true)
       try {
         const prevBounds = getShotTrimBounds(prevShot)
         const at = Math.max(0, prevBounds.trimStart + prevBounds.visibleDur - 0.08)
-        const res = await telaApi.captureVideoFrame(project.id, prevActive.relPath, at)
-        updateActiveShot((s) => {
+        const res = await telaApi.captureVideoFrame(targetProjectId, prevActive.relPath, at)
+        updateShotById(targetProjectId, targetShotId, (s) => {
           const patch = { startFrame: res.media }
           return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
         })
@@ -476,7 +521,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
     }
     const fallback = prevShot.endFrame || prevShot.startFrame
     if (fallback) {
-      updateActiveShot((s) => {
+      updateShotById(targetProjectId, targetShotId, (s) => {
         const patch = { startFrame: fallback }
         return { ...s, ...patch, mode: inferKeyframeMode(s, patch) }
       })
@@ -485,16 +530,14 @@ export const DirectorShotInspector: React.FC<Props> = ({
   }
 
   const handleImportSourceVideo = async () => {
+    const targetProjectId = project.id
     const files = await telaApi.pickMediaFiles('video', false)
     if (!files.length) return
     setImportingSource(true)
     try {
-      const clip = await telaApi.importSourceClip(project.id, files[0])
+      const clip = await telaApi.importSourceClip(targetProjectId, files[0])
       updateProject(
-        (p) => ({
-          ...p,
-          sourceTimeline: { clips: [clip] }
-        }),
+        (p) => (p.id === targetProjectId ? { ...p, sourceTimeline: { clips: [clip] } } : p),
         true
       )
       pushToast('success', `已载入源视频（${clip.durationSec.toFixed(1)}s）`)
@@ -505,7 +548,8 @@ export const DirectorShotInspector: React.FC<Props> = ({
     }
   }
 
-  const handleAutoDetectScenes = async () => {
+  const doAutoDetectScenes = async () => {
+    const targetProjectId = project.id
     const clip = project.sourceTimeline.clips[0]
     if (!clip) return
     setDetectingScenes(true)
@@ -522,7 +566,8 @@ export const DirectorShotInspector: React.FC<Props> = ({
         sourceEndSec: seg.endSec,
         continuityFromPrev: false
       }))
-      updateProject((p) => ({ ...p, shots: newShots }), true)
+      updateProject((p) => (p.id === targetProjectId ? { ...p, shots: newShots } : p), true)
+      setActiveShotId(newShots[0].id)
       pushToast('success', `已智能切分生成 ${newShots.length} 个重绘分镜`)
     } catch (err) {
       pushToast('error', String(err))
@@ -531,7 +576,21 @@ export const DirectorShotInspector: React.FC<Props> = ({
     }
   }
 
+  const handleAutoDetectScenes = () => {
+    const hasExistingWork = project.shots.some(
+      (s) => Boolean(s.prompt.trim()) || s.takes.length > 0 || Boolean(s.startFrame) || Boolean(s.endFrame)
+    )
+    if (hasExistingWork) {
+      setConfirmAutoSplitOpen(true)
+    } else {
+      void doAutoDetectScenes()
+    }
+  }
+
   const handleAddLocalRef = async (kind: DirectorAssetKind) => {
+    const targetProjectId = project.id
+    const targetShotId = shot.id
+    const videoEditAtStart = isVideoEditTab
     const quota = refUsage[kind]
     if (quota.remaining <= 0) {
       pushToast('error', `当前分镜该类参考素材已达上限 (${quota.count}/${quota.limit})`)
@@ -540,16 +599,22 @@ export const DirectorShotInspector: React.FC<Props> = ({
     const files = await telaApi.pickMediaFiles(kind, true)
     if (!files.length) return
     const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-    const nextList = [...shot[listKey]]
+    const newlyAdded: DirectorShot['refs'] = []
     let rem = quota.remaining
-    let added = 0
     for (const fp of files) {
       if (rem <= 0) break
       try {
-        const res = await telaApi.importProjectMedia(project.id, fp, kind)
-        const slotIndex = getNextSlotIndexForProject(project, kind, nextList)
+        const res = await telaApi.importProjectMedia(targetProjectId, fp, kind)
+        const freshProj = useStudioStore.getState().activeProject
+        if (!freshProj || freshProj.id !== targetProjectId) break
+        const freshShot = freshProj.shots.find((s) => s.id === targetShotId)
+        if (!freshShot) break
+        const slotIndex = getNextSlotIndexForProject(freshProj, kind, [
+          ...freshShot[listKey],
+          ...newlyAdded
+        ])
         const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
-        nextList.push({
+        newlyAdded.push({
           id: createAssetId(),
           kind,
           slotIndex,
@@ -559,24 +624,26 @@ export const DirectorShotInspector: React.FC<Props> = ({
           thumbRelPath: res.thumbRelPath
         })
         rem -= 1
-        added += 1
       } catch (err) {
         pushToast('error', String(err))
       }
     }
-    if (added > 0) {
-      updateActiveShot((s) => ({
+    if (newlyAdded.length > 0) {
+      updateShotById(targetProjectId, targetShotId, (s) => ({
         ...s,
-        [listKey]: nextList,
-        mode: isVideoEditTab ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
+        [listKey]: [...s[listKey], ...newlyAdded],
+        mode: videoEditAtStart ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v'
       }))
-      pushToast('success', `已添加 ${added} 份本镜参考素材`)
+      pushToast('success', `已添加 ${newlyAdded.length} 份本镜参考素材`)
     }
   }
 
   const handleRemoveLocalRef = async (kind: DirectorAssetKind, assetId: string, relPath: string) => {
+    const targetProjectId = project.id
+    const targetShotId = shot.id
     const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-    updateActiveShot((s) => {
+    const removed = shot[listKey].find((a) => a.id === assetId)
+    updateShotById(targetProjectId, targetShotId, (s) => {
       const nextList = s[listKey].filter((a) => a.id !== assetId)
       const hasMention = /<Picture\s+\d+\s*>/i.test(s.prompt || '')
       return {
@@ -588,7 +655,18 @@ export const DirectorShotInspector: React.FC<Props> = ({
             : s.mode
       }
     })
-    await telaApi.removeProjectFile(project.id, relPath).catch(() => {})
+    const latest = useStudioStore.getState().activeProject
+    if (latest && latest.id === targetProjectId && !isProjectRelPathReferenced(latest, relPath)) {
+      await telaApi.removeProjectFile(targetProjectId, relPath).catch(() => {})
+    }
+    if (
+      removed?.thumbRelPath &&
+      latest &&
+      latest.id === targetProjectId &&
+      !isProjectRelPathReferenced(latest, removed.thumbRelPath)
+    ) {
+      await telaApi.removeProjectFile(targetProjectId, removed.thumbRelPath).catch(() => {})
+    }
   }
 
   const handlePromptChange = (val: string) => {
@@ -606,11 +684,13 @@ export const DirectorShotInspector: React.FC<Props> = ({
   }
 
   const handleAddRemakePin = async () => {
+    const targetProjectId = project.id
+    const targetShotId = shot.id
     const files = await telaApi.pickMediaFiles('image', false)
     if (!files.length) return
     try {
-      const res = await telaApi.importProjectMedia(project.id, files[0], 'image')
-      updateActiveShot((s) => ({
+      const res = await telaApi.importProjectMedia(targetProjectId, files[0], 'image')
+      updateShotById(targetProjectId, targetShotId, (s) => ({
         ...s,
         remakePins: [
           ...s.remakePins,
@@ -624,20 +704,26 @@ export const DirectorShotInspector: React.FC<Props> = ({
   }
 
   const handleRemoveRemakePin = async (pinId: string, relPath: string) => {
-    updateActiveShot((s) => ({
+    const targetProjectId = project.id
+    const targetShotId = shot.id
+    updateShotById(targetProjectId, targetShotId, (s) => ({
       ...s,
       remakePins: s.remakePins.filter((p) => p.id !== pinId)
     }))
-    await telaApi.removeProjectFile(project.id, relPath).catch(() => {})
+    const latest = useStudioStore.getState().activeProject
+    if (latest && latest.id === targetProjectId && !isProjectRelPathReferenced(latest, relPath)) {
+      await telaApi.removeProjectFile(targetProjectId, relPath).catch(() => {})
+    }
   }
 
   const handleClearMask = async () => {
+    const targetProjectId = project.id
     const old = shot.maskRelPath
     updateActiveShot((s) => ({ ...s, maskRelPath: null, facefix: false }))
     if (old) {
       const latest = useStudioStore.getState().activeProject
-      if (!latest || !isProjectRelPathReferenced(latest, old)) {
-        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      if (latest && latest.id === targetProjectId && !queueFiles.uses(old) && !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(targetProjectId, old).catch(() => {})
       }
     }
   }
@@ -647,31 +733,30 @@ export const DirectorShotInspector: React.FC<Props> = ({
       onOpenMaskEditor(buildMediaUrl(shot.startFrame.relPath))
       return
     }
-    if (activeTake) {
+    // Match the compiler's canvas order: explicit image, active source clip, then take.
+    const canvas = maskSource ?? activeTake
+    if (canvas) {
       try {
-        const res = await telaApi.captureVideoFrame(project.id, activeTake.relPath, 0)
-        onOpenMaskEditor(res.url)
+        const start = shot.sourceStartSec
+        const end = shot.sourceEndSec
+        const sliced = maskSource && start != null && end != null &&
+          end - start >= 0.3 && (start > 0.05 || maskSource.durationSec - end > 0.05)
+        const res = await telaApi.captureVideoFrame(project.id, canvas.relPath, sliced ? start : 0)
+        const latest = useStudioStore.getState()
+        if (latest.activeProject?.id === project.id && latest.activeShotId === shot.id) {
+          onOpenMaskEditor(res.url)
+        }
         return
       } catch (err) {
         pushToast('error', String(err))
         return
       }
     }
-    if (sourceClip) {
-      try {
-        const at = Math.max(0, Number(shot.sourceStartSec ?? 0))
-        const res = await telaApi.captureVideoFrame(project.id, sourceClip.relPath, at)
-        onOpenMaskEditor(res.url)
-        return
-      } catch (err) {
-        pushToast('error', String(err))
-        return
-      }
-    }
-    pushToast('info', '请先设置首帧、导入源视频或生成样片后再绘制局部蒙版')
+    pushToast('info', '请在「视频重绘」导入源视频，或先生成样片再绘制局部蒙版')
   }
 
   const handleClearSourceVideo = async () => {
+    const targetProjectId = project.id
     const old = sourceClip?.relPath
     updateProject(
       (p) => ({
@@ -682,8 +767,8 @@ export const DirectorShotInspector: React.FC<Props> = ({
     )
     if (old) {
       const latest = useStudioStore.getState().activeProject
-      if (!latest || !isProjectRelPathReferenced(latest, old)) {
-        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      if (latest && latest.id === targetProjectId && !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(targetProjectId, old).catch(() => {})
       }
     }
   }
@@ -710,20 +795,60 @@ export const DirectorShotInspector: React.FC<Props> = ({
   }
 
   const handleClearControl = async () => {
+    const targetProjectId = project.id
     const old = shot.controlRelPath
     updateActiveShot((s) => ({ ...s, controlRelPath: null }))
     if (old) {
       const latest = useStudioStore.getState().activeProject
-      if (!latest || !isProjectRelPathReferenced(latest, old)) {
-        await telaApi.removeProjectFile(project.id, old).catch(() => {})
+      if (latest && latest.id === targetProjectId && !isProjectRelPathReferenced(latest, old)) {
+        await telaApi.removeProjectFile(targetProjectId, old).catch(() => {})
       }
     }
   }
 
   const handleDeleteTake = async (take: DirectorShotTake) => {
+    const targetProjectId = project.id
+    const targetShotId = shot.id
+    const wasActiveTake = activeTake?.id === take.id
     try {
-      const updated = await telaApi.deleteShotTake(project.id, shot.id, take.id)
-      useStudioStore.setState({ activeProject: updated })
+      // 先将内存中的未保存改动落盘，防止后端删除版本返回旧盘快照覆盖最新编辑
+      await flushSave()
+      const latest = useStudioStore.getState()
+      if (latest.activeProject?.id !== targetProjectId || latest.dirty || latest.saving) {
+        pushToast('error', '请先保存当前工程再删除版本。')
+        return
+      }
+      if (queueFiles.uses(take.relPath) || useQueue.getState().rows.some(r => pending(r) &&
+          r.projectId === targetProjectId && r.work?.kind === 'take' && r.work.takeId === take.id)) {
+        pushToast('error', '队列仍在使用这个版本，请等任务完成或取消排队后再删除。')
+        return
+      }
+      const updated = await telaApi.deleteShotTake(targetProjectId, targetShotId, take.id)
+      const updatedShot = updated.shots.find((s) => s.id === targetShotId)
+      if (!updatedShot) return
+      useStudioStore.setState((state) => {
+        if (!state.activeProject || state.activeProject.id !== targetProjectId) return state
+        return {
+          activeProject: {
+            ...state.activeProject,
+            updatedAt: updated.updatedAt,
+            shots: state.activeProject.shots.map((s) =>
+              s.id === targetShotId
+                ? {
+                    ...s,
+                    takes: updatedShot.takes,
+                    activeTakeId: updatedShot.activeTakeId,
+                    ...(wasActiveTake ? { trimStartSec: 0, trimEndSec: 0 } : {})
+                  }
+                : s
+            )
+          },
+          dirty: wasActiveTake ? true : state.dirty
+        }
+      })
+      if (wasActiveTake) {
+        await flushSave()
+      }
       pushToast('info', '已删除该版本成片')
     } catch (err) {
       pushToast('error', String(err))
@@ -798,7 +923,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
             <Button
               size="sm"
               variant={hasGeneratedTakes ? 'secondary' : 'default'}
-              disabled={anyJobRunning}
+              disabled={isThisShotRunning}
               onClick={handleRunThisShot}
               className="shrink-0 rounded-full px-3.5 font-semibold"
             >
@@ -968,25 +1093,41 @@ export const DirectorShotInspector: React.FC<Props> = ({
                           </button>
                         </div>
                       ) : (
-                        <button
-                          type="button"
-                          title={`从历史素材选择${label}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setHistoryPicker({
-                              target: field,
-                              allowedTypes: ['image'],
-                              defaultType: 'image',
-                              multiple: false,
-                              maxSelect: 1,
-                              title: `从历史素材选择${label}`
-                            })
-                          }}
-                          className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-0.5 rounded-full bg-[var(--studio-surface)]/95 px-2 py-0.5 text-[10.5px] font-medium text-[var(--studio-accent)] shadow-xs transition hover:bg-blue-500/15 cursor-pointer"
-                        >
-                          <IconHistory className="size-3" />
-                          历史选
-                        </button>
+                        <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
+                          {field === 'endFrame' && (
+                            <button
+                              type="button"
+                              title="AI 生成尾帧图"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onOpenWorkshop('endFrame')
+                              }}
+                              className="inline-flex items-center gap-0.5 rounded-full bg-[var(--studio-surface)]/95 px-2 py-0.5 text-[10.5px] font-medium text-[var(--studio-accent)] shadow-xs transition hover:bg-blue-500/15 cursor-pointer"
+                            >
+                              <IconSparkles className="size-3" />
+                              AI图
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            title={`从历史素材选择${label}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setHistoryPicker({
+                                target: field,
+                                allowedTypes: ['image'],
+                                defaultType: 'image',
+                                multiple: false,
+                                maxSelect: 1,
+                                title: `从历史素材选择${label}`
+                              })
+                            }}
+                            className="inline-flex items-center gap-0.5 rounded-full bg-[var(--studio-surface)]/95 px-2 py-0.5 text-[10.5px] font-medium text-[var(--studio-accent)] shadow-xs transition hover:bg-blue-500/15 cursor-pointer"
+                          >
+                            <IconHistory className="size-3" />
+                            历史选
+                          </button>
+                        </div>
                       )}
                     </div>
                   </React.Fragment>
@@ -1150,15 +1291,21 @@ export const DirectorShotInspector: React.FC<Props> = ({
                             max={Math.max(0, sourceClip.durationSec - 0.3)}
                             value={shot.sourceStartSec ?? 0}
                             onChange={(e) => {
-                              const v = Math.max(
-                                0,
-                                Math.min(sourceClip.durationSec - 0.2, Number(e.target.value) || 0)
-                              )
-                              updateActiveShot((s) => ({
-                                ...s,
-                                sourceStartSec: Number(v.toFixed(2)),
-                                sourceEndSec: s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
-                              }))
+                              const maxStart = Math.max(0, sourceClip.durationSec - 0.3)
+                              const v = Math.max(0, Math.min(maxStart, Number(e.target.value) || 0))
+                              const nextStart = Number(v.toFixed(2))
+                              updateActiveShot((s) => {
+                                const curEnd = s.sourceEndSec ?? Number(sourceClip.durationSec.toFixed(2))
+                                const nextEnd =
+                                  curEnd < nextStart + 0.3
+                                    ? Number(Math.min(sourceClip.durationSec, nextStart + 0.3).toFixed(2))
+                                    : curEnd
+                                return {
+                                  ...s,
+                                  sourceStartSec: nextStart,
+                                  sourceEndSec: nextEnd
+                                }
+                              })
                             }}
                             className="h-6.5 border-0 bg-transparent p-0 text-right font-mono text-xs tabular-nums focus-visible:ring-0"
                           />
@@ -1311,6 +1458,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
             </p>
           )}
           <DirectorMentionEditor
+            key={shot.id}
             value={shot.prompt}
             onChange={handlePromptChange}
             mentions={mentionCatalog}
@@ -1319,11 +1467,12 @@ export const DirectorShotInspector: React.FC<Props> = ({
             minHeight={96}
             maxHeight={420}
             emptyMentionsText="左侧素材库为空，请先导入图片、视频或音色"
-            canInsertMention={(tag, pendingTags) =>
-              checkCanInsertMentionForShot(project, shot, tag, pendingTags)
+            canInsertMention={(tag, pendingTags, replacedTags) =>
+              checkCanInsertMentionForShot(project, shot, tag, pendingTags, replacedTags)
             }
             onBlocked={(reason) => pushToast('error', reason)}
             externalInsert={pendingMentionInsert}
+            onExternalInsertHandled={() => useStudioStore.setState({ pendingMentionInsert: null })}
           />
         </div>
 
@@ -1390,6 +1539,12 @@ export const DirectorShotInspector: React.FC<Props> = ({
             />
           </button>
 
+          {!showMoreOptions && shot.facefix && faceFixIssue && (
+            <button type="button" onClick={() => setShowMoreOptions(true)}
+              className="w-full rounded-lg bg-amber-500/10 p-2 text-left text-xs leading-5 text-amber-800 dark:text-amber-200">
+              人脸精修未就绪。{faceFixIssue} 点击展开设置。
+            </button>
+          )}
           {showMoreOptions && (
             <div className="mt-3 flex flex-col gap-3 text-sm">
               {/* 本镜随机种子（留空则跟随全局设置，默认始终随机） */}
@@ -1556,9 +1711,15 @@ export const DirectorShotInspector: React.FC<Props> = ({
               {/* 视频重绘专属选项与关键帧换装定锚 */}
               {isVideoEditTab && (
                 <div className="flex flex-col gap-3 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 p-3">
+                  {shot.facefix && (
+                    <p className="text-xs leading-5 text-muted-foreground">
+                      要使用仅配音或换装重制，请先关闭下方的「人脸精修增强」。
+                    </p>
+                  )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[13px] font-medium text-foreground">保留原画面，仅生成配音</span>
                     <Switch
+                      disabled={shot.facefix && !shot.dubMode}
                       checked={shot.dubMode}
                       onCheckedChange={(checked) =>
                         updateActiveShot((s) => ({
@@ -1572,6 +1733,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
                   <div className="flex items-center justify-between gap-2 border-t border-[var(--studio-border)]/70 pt-2.5">
                     <span className="text-[13px] font-medium text-foreground">人物换装 / 视频编辑重制</span>
                     <Switch
+                      disabled={shot.facefix && !shot.remakeEnabled}
                       checked={shot.remakeEnabled}
                       onCheckedChange={(checked) =>
                         updateActiveShot((s) => ({
@@ -1689,7 +1851,12 @@ export const DirectorShotInspector: React.FC<Props> = ({
                                 updateActiveShot((s) => ({
                                   ...s,
                                   remakePins: s.remakePins.map((p) =>
-                                    p.id === pin.id ? { ...p, frame: Math.max(0, Number(e.target.value) || 0) } : p
+                                    p.id === pin.id
+                                      ? {
+                                          ...p,
+                                          frame: Math.max(0, Math.min(736, Math.round(Number(e.target.value) || 0)))
+                                        }
+                                      : p
                                   )
                                 }))
                               }
@@ -1803,15 +1970,23 @@ export const DirectorShotInspector: React.FC<Props> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between pt-0.5 text-[13px]">
-                      <span className="text-foreground">人脸精修增强</span>
-                      <Switch
-                        checked={shot.facefix}
-                        onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, facefix: checked }))}
-                      />
-                    </div>
                   </>
                 )}
+                <div className="flex items-center justify-between gap-2 pt-0.5 text-[13px]">
+                  <span className="font-medium text-foreground">人脸精修增强 · FaceFix</span>
+                  <Switch aria-label="人脸精修增强 FaceFix" aria-describedby="facefix-help"
+                    disabled={Boolean(faceFixIssue) && !shot.facefix}
+                    checked={shot.facefix}
+                    onCheckedChange={(checked) => updateActiveShot((s) => ({ ...s, facefix: checked }))}
+                  />
+                </div>
+                <p id="facefix-help" role={shot.facefix && faceFixIssue ? 'alert' : undefined}
+                  className={cn('text-xs leading-5', shot.facefix && faceFixIssue
+                    ? 'text-amber-800 dark:text-amber-200' : 'text-muted-foreground')}>
+                  {faceFixIssue
+                    ? (shot.facefix ? '暂不能提交。可关闭人脸精修，或按以下提示处理。' : '') + faceFixIssue
+                    : '将在' + maskCanvas + '上精修蒙版内的人脸，更换底图后请重新检查蒙版。'}
+                </p>
               </div>
 
               {/* ControlNet-Union v2 结构控制（深度 / 线稿 / 姿态图或视频，≤15s INT8/BF16） */}
@@ -2342,7 +2517,13 @@ export const DirectorShotInspector: React.FC<Props> = ({
                 <ContextMenu key={take.id}>
                   <ContextMenuTrigger asChild>
                     <div
-                      onClick={() => updateActiveShot((s) => ({ ...s, activeTakeId: take.id }))}
+                      onClick={() =>
+                        updateActiveShot((s) =>
+                          s.activeTakeId === take.id
+                            ? s
+                            : { ...s, activeTakeId: take.id, trimStartSec: 0, trimEndSec: 0 }
+                        )
+                      }
                       className={cn(
                         'group relative w-28 shrink-0 cursor-pointer overflow-hidden rounded-xl border-2 transition',
                         isSelected
@@ -2361,7 +2542,7 @@ export const DirectorShotInspector: React.FC<Props> = ({
                             className="absolute inset-0 size-full object-cover"
                           />
                         ) : (
-                          <div className="flex size-full items-center justify-center text-xs text-white/75">
+                          <div className="flex size-full items-center justify-center text-xs font-medium text-muted-foreground">
                             {verLabel}
                           </div>
                         )}
@@ -2474,6 +2655,31 @@ export const DirectorShotInspector: React.FC<Props> = ({
             : undefined
         }
       />
+
+      <Dialog open={confirmAutoSplitOpen} onOpenChange={setConfirmAutoSplitOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认智能拆镜并覆盖当前分镜？</DialogTitle>
+            <DialogDescription>
+              识别完成后将按源视频切点重新生成时间轴分镜，当前已有提示词与成片关联将被覆盖（可通过 Ctrl+Z 撤回）。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setConfirmAutoSplitOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setConfirmAutoSplitOpen(false)
+                void doAutoDetectScenes()
+              }}
+            >
+              确认智能拆镜
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </aside>
   )
 }

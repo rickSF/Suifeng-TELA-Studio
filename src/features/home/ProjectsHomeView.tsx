@@ -103,6 +103,8 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
 
   const [renameTarget, setRenameTarget] = useState<DirectorProjectSummary | null>(null)
   const [renameValue, setRenameValue] = useState('')
+  const [renaming, setRenaming] = useState(false)
+  const [exportingPackId, setExportingPackId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<DirectorProjectSummary | null>(null)
   const [deleting, setDeleting] = useState(false)
 
@@ -140,13 +142,21 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
   )
 
   const handleExportPack = async (p: DirectorProjectSummary) => {
+    if (exportingPackId) {
+      pushToast('info', '正在打包其他工程，请稍候…')
+      return
+    }
     const targetPath = await telaApi.pickExportPackPath(p.title || 'project')
     if (!targetPath) return
+    setExportingPackId(p.id)
+    pushToast('info', `正在打包工程「${p.title}」，请稍候…`)
     try {
       await telaApi.exportProjectPack(p.id, targetPath)
       pushToast('success', `已备份工程包「${p.title}」`)
     } catch (err) {
       pushToast('error', String(err))
+    } finally {
+      setExportingPackId(null)
     }
   }
 
@@ -164,9 +174,14 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
   }
 
   const confirmRename = async () => {
-    if (!renameTarget || !renameValue.trim()) return
-    await renameProject(renameTarget.id, renameValue.trim())
-    setRenameTarget(null)
+    if (renaming || !renameTarget || !renameValue.trim()) return
+    setRenaming(true)
+    try {
+      const ok = await renameProject(renameTarget.id, renameValue.trim())
+      if (ok) setRenameTarget(null)
+    } finally {
+      setRenaming(false)
+    }
   }
 
   const confirmDelete = async () => {
@@ -395,8 +410,16 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                   <ContextMenu key={p.id}>
                     <ContextMenuTrigger asChild>
                       <div
+                        role="button"
+                        tabIndex={0}
                         onClick={() => void openProject(p.id)}
-                        className="group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-[var(--studio-accent)]/70 hover:shadow-xl"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            void openProject(p.id)
+                          }
+                        }}
+                        className="group flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] shadow-xs transition-all duration-200 hover:-translate-y-0.5 hover:border-[var(--studio-accent)]/70 hover:shadow-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--studio-accent)]/60"
                       >
                         {/* 16:9 封面舞台 */}
                         <div className="relative aspect-video w-full overflow-hidden bg-[#141518]">
@@ -443,6 +466,7 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                           {/* 右上角更多菜单按钮 */}
                           <div
                             onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
                             className="absolute right-2.5 top-2.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
                           >
                             <DropdownMenu>
@@ -505,8 +529,16 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                   <ContextMenu key={p.id}>
                     <ContextMenuTrigger asChild>
                       <div
+                        role="button"
+                        tabIndex={0}
                         onClick={() => void openProject(p.id)}
-                        className="group flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-3 transition hover:border-[var(--studio-accent)]/70 hover:shadow-md"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            void openProject(p.id)
+                          }
+                        }}
+                        className="group flex cursor-pointer items-center justify-between gap-4 rounded-2xl border border-[var(--studio-border)] bg-[var(--studio-surface)] p-3 transition hover:border-[var(--studio-accent)]/70 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--studio-accent)]/60"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-4">
                           <div className="relative aspect-video w-32 shrink-0 overflow-hidden rounded-xl bg-[#141518]">
@@ -542,7 +574,11 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
                           </div>
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-3" onClick={(e) => e.stopPropagation()}>
+                        <div
+                          className="flex shrink-0 items-center gap-3"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
                           <span className="hidden md:inline text-[13px] text-muted-foreground tabular-nums">
                             {formatRelativeTime(p.updatedAt)}
                           </span>
@@ -608,7 +644,12 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
       </div>
 
       {/* 重命名 Dialog */}
-      <Dialog open={Boolean(renameTarget)} onOpenChange={(v) => !v && setRenameTarget(null)}>
+      <Dialog
+        open={Boolean(renameTarget)}
+        onOpenChange={(v) => {
+          if (!v && !renaming) setRenameTarget(null)
+        }}
+      >
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>重命名项目</DialogTitle>
@@ -627,11 +668,14 @@ export const ProjectsHomeView: React.FC<Props> = ({ onOpenCreateDialog }) => {
             placeholder="输入项目名称"
           />
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setRenameTarget(null)}>
+            <Button variant="secondary" disabled={renaming} onClick={() => setRenameTarget(null)}>
               取消
             </Button>
-            <Button disabled={!renameValue.trim()} onClick={() => void confirmRename()}>
-              保存名称
+            <Button
+              disabled={renaming || !renameValue.trim()}
+              onClick={() => void confirmRename()}
+            >
+              {renaming ? '保存中…' : '保存名称'}
             </Button>
           </DialogFooter>
         </DialogContent>

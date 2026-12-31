@@ -15,6 +15,8 @@ export interface TimelineRulerCanvasProps {
   showPlayhead?: boolean
   /** 读取实时 DOM scrollLeft，避免缩容/重置时残留旧偏移 */
   getScrollLeft?: () => number
+  /** 可选：滚动容器引用，用于在标尺上拖动至左右边缘时自动平滑滚屏 */
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>
   onScrubStart?: () => void
   onScrubSec: (sec: number) => void
   onScrubEnd?: () => void
@@ -85,6 +87,7 @@ export const TimelineRulerCanvas = forwardRef<TimelineRulerHandle, TimelineRuler
       contentEndSec,
       showPlayhead = true,
       getScrollLeft,
+      scrollContainerRef,
       onScrubStart,
       onScrubSec,
       onScrubEnd,
@@ -95,6 +98,8 @@ export const TimelineRulerCanvas = forwardRef<TimelineRulerHandle, TimelineRuler
     const canvasRef = useRef<HTMLCanvasElement | null>(null)
     const latestScrollRef = useRef(0)
     const scrubbingRef = useRef(false)
+    const latestClientXRef = useRef(0)
+    const edgeRafRef = useRef(0)
     const getScrollLeftRef = useRef(getScrollLeft)
     getScrollLeftRef.current = getScrollLeft
 
@@ -279,6 +284,23 @@ export const TimelineRulerCanvas = forwardRef<TimelineRulerHandle, TimelineRuler
       return () => obs.disconnect()
     }, [draw])
 
+    useEffect(() => {
+      return () => {
+        scrubbingRef.current = false
+        if (edgeRafRef.current) {
+          cancelAnimationFrame(edgeRafRef.current)
+          edgeRafRef.current = 0
+        }
+      }
+    }, [])
+
+    const stopEdgeAutoScroll = useCallback(() => {
+      if (edgeRafRef.current) {
+        cancelAnimationFrame(edgeRafRef.current)
+        edgeRafRef.current = 0
+      }
+    }, [])
+
     const clientXToInfo = (clientX: number): { sec: number; viewportX: number } | null => {
       const el = canvasRef.current
       if (!el) return null
@@ -296,12 +318,51 @@ export const TimelineRulerCanvas = forwardRef<TimelineRulerHandle, TimelineRuler
       const info = clientXToInfo(e.clientX)
       if (!info) return
       scrubbingRef.current = true
+      latestClientXRef.current = e.clientX
       e.currentTarget.setPointerCapture(e.pointerId)
       onScrubStart?.()
       onScrubSec(info.sec)
+
+      if (scrollContainerRef) {
+        stopEdgeAutoScroll()
+        const tickEdge = () => {
+          if (!scrubbingRef.current) {
+            edgeRafRef.current = 0
+            return
+          }
+          const sc = scrollContainerRef.current
+          if (sc) {
+            const rect = sc.getBoundingClientRect()
+            const margin = 36
+            const cx = latestClientXRef.current
+            let delta = 0
+            if (cx > rect.right - margin) {
+              delta = Math.min(26, (cx - (rect.right - margin)) * 0.45)
+            } else if (cx < rect.left + margin) {
+              delta = -Math.min(26, (rect.left + margin - cx) * 0.45)
+            }
+            if (Math.abs(delta) > 0.5) {
+              const maxSl = Math.max(0, sc.scrollWidth - sc.clientWidth)
+              const nextSl = Math.max(0, Math.min(maxSl, sc.scrollLeft + delta))
+              if (Math.abs(nextSl - sc.scrollLeft) > 0.2) {
+                sc.scrollLeft = nextSl
+                draw(nextSl)
+                const nextInfo = clientXToInfo(cx)
+                if (nextInfo) {
+                  onHoverChange?.(nextInfo)
+                  onScrubSec(nextInfo.sec)
+                }
+              }
+            }
+          }
+          edgeRafRef.current = requestAnimationFrame(tickEdge)
+        }
+        edgeRafRef.current = requestAnimationFrame(tickEdge)
+      }
     }
 
     const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      latestClientXRef.current = e.clientX
       const info = clientXToInfo(e.clientX)
       onHoverChange?.(info)
       if (scrubbingRef.current && info) {
@@ -312,6 +373,7 @@ export const TimelineRulerCanvas = forwardRef<TimelineRulerHandle, TimelineRuler
     const endScrub = (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!scrubbingRef.current) return
       scrubbingRef.current = false
+      stopEdgeAutoScroll()
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId)
       }

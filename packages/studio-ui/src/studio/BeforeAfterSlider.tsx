@@ -39,15 +39,30 @@ function appendCompatParam(url: string): string {
   return `${url}&compat=1`
 }
 
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
   const tag = target.tagName
-  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true
-  if (tag === 'INPUT') {
-    const type = (target as HTMLInputElement).type?.toLowerCase()
-    return type !== 'range' && type !== 'button' && type !== 'checkbox'
-  }
-  return false
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return true
+  return Boolean(
+    target.closest(
+      'button, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="switch"], [role="checkbox"], [role="menuitem"], [role="option"]'
+    )
+  )
+}
+
+function isBlockedByModal(container: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false
+  const dialogs = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
+    )
+  )
+  if (dialogs.length === 0) return false
+  if (!container) return true
+  const ownDialog = container.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]')
+  if (!ownDialog) return true
+  return dialogs[dialogs.length - 1] !== ownDialog
 }
 
 function clampPan(
@@ -133,6 +148,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
   const [duration, setDuration] = useState(0)
   const [isMuted, setIsMuted] = useState(muted)
   const [playbackRate, setPlaybackRate] = useState<0.5 | 1>(1)
+  const [isScrubbing, setIsScrubbing] = useState(false)
   const scrubbingRef = useRef(false)
 
   // 指针拖拽状态（区分卷帘滑块拖动与画面平移拖动）
@@ -156,8 +172,13 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     setLeftReady(false)
     setLeftWaiting(false)
     setLeftErr(false)
+    setImgRetrySeq(0)
     setCurrentTime(0)
     setDuration(0)
+    setWantPlay(true)
+    setIsPlaying(false)
+    setIsScrubbing(false)
+    scrubbingRef.current = false
     setZoom(1)
     setPan({ x: 0, y: 0 })
   }, [leftUrl])
@@ -168,7 +189,13 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     setRightReady(false)
     setRightWaiting(false)
     setRightErr(false)
+    setImgRetrySeq(0)
     setCurrentTime(0)
+    setDuration(0)
+    setWantPlay(true)
+    setIsPlaying(false)
+    setIsScrubbing(false)
+    scrubbingRef.current = false
     setZoom(1)
     setPan({ x: 0, y: 0 })
   }, [rightUrl])
@@ -294,7 +321,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
       v.playbackRate = playbackRate
     })
 
-    if (!wantPlay || !bothReady || anyBuffering || scrubbingRef.current) {
+    if (!wantPlay || !bothReady || anyBuffering || isScrubbing) {
       vids.forEach((v) => {
         if (!v.paused) v.pause()
       })
@@ -330,7 +357,7 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     return () => {
       cancelled = true
     }
-  }, [hasVideo, leftIsVideo, rightIsVideo, wantPlay, bothReady, anyBuffering, playbackRate, leftSrc, rightSrc, mode])
+  }, [hasVideo, leftIsVideo, rightIsVideo, wantPlay, bothReady, anyBuffering, isScrubbing, playbackRate, leftSrc, rightSrc, mode])
 
   // 高频时间轴同步与防漂移校准
   useEffect(() => {
@@ -439,12 +466,13 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
     [hasVideo, leftIsVideo, rightIsVideo, currentTime, seekBoth]
   )
 
-  // 全局空格键播放/暂停 & 左右方向键逐帧步进（capture 阶段截获，防止按钮焦点吞掉空格）
+  // 全局空格键播放/暂停 & 左右方向键逐帧步进（capture 阶段截获，但避开上层模态框与可交互控件）
   useEffect(() => {
     if (!hasVideo) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (isEditableKeyboardTarget(e.target)) return
+      if (isBlockedByModal(stageRef.current)) return
+      if (isInteractiveKeyboardTarget(e.target)) return
       if (e.code === 'Space' || e.key === ' ') {
         if (e.repeat) return
         e.preventDefault()
@@ -900,9 +928,11 @@ export const BeforeAfterSlider: React.FC<BeforeAfterSliderProps> = ({
           onSeek={seekBoth}
           onScrubStart={() => {
             scrubbingRef.current = true
+            setIsScrubbing(true)
           }}
           onScrubEnd={() => {
             scrubbingRef.current = false
+            setIsScrubbing(false)
           }}
           onToggleRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : 1))}
           onToggleMute={() => setIsMuted((m) => !m)}

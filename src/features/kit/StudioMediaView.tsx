@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   IconFileMusic,
   IconMicrophone,
+  IconWaveSine,
   IconMovie,
   IconRefresh,
   IconSubtitles,
@@ -15,13 +16,15 @@ import {
   telaApi,
   type KitStatus,
   type MvRequest,
-  type StudioMediaResult
+  type StudioMediaResult,
+  type StudioVoiceModel,
+  type StudioVoiceOptions
 } from '@/shared/lib/telaBridge'
 import type { GenerationRecord } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
 
 type Action = StudioMediaResult['action']
-const audioModes = ['clone', 'asr'] as const
+const audioModes = ['clone', 'design', 'asr'] as const
 type Asset = { path: string; label: string }
 const references = [
   { key: 'reference', title: '主体', hint: '人物外观或物品特征' },
@@ -32,6 +35,7 @@ type ReferenceKey = (typeof references)[number]['key']
 
 const modes = {
   clone: { title: '音色配音', icon: IconMicrophone, submit: '生成配音', format: 'WAV' },
+  design: { title: '音色设计', icon: IconWaveSine, submit: '生成试听', format: 'WAV' },
   asr: { title: '语音转字幕', icon: IconSubtitles, submit: '识别语音', format: 'TXT' },
   mv: { title: 'AI 导演 MV', icon: IconMovie, submit: '生成分镜并进入导演台', format: 'MP4' }
 }
@@ -41,6 +45,215 @@ const field =
 const basename = (path: string) => path.split(/[\\/]/).pop() || path
 const message = (err: unknown) => String(err).replace(/^Error:\s*/, '')
 
+type Clip = { start: number; end: number }
+const languages: Record<string, string> = { zh: '中文', en: '英语', ja: '日语', es: '西班牙语', ar: '阿拉伯语' }
+const emotions = ['快乐', '愤怒', '悲伤', '恐惧', '厌恶', '忧郁', '惊讶', '平静']
+const singleEmotion = (index: number) => emotions.map((_, i) => i === index ? 1 : 0)
+const seconds = (value: number) => Math.round(value * 1000) / 1000
+
+function ReferenceClip({ source, clip, onChange }: {
+  source: Asset
+  clip?: Clip
+  onChange?: (clip?: Clip) => void
+}) {
+  const player = useRef<HTMLMediaElement | null>(null)
+  const [duration, setDuration] = useState(0)
+  const [listening, setListening] = useState(false)
+  const [error, setError] = useState(false)
+  const { start, end } = clip ?? { start: 0, end: Math.min(duration, 30) }
+  const stop = () => {
+    player.current?.pause()
+    setListening(false)
+  }
+  const edit = (edge: keyof Clip, value: number) => {
+    if (!duration || !Number.isFinite(value)) return
+    stop()
+    const pos = Math.max(0, Math.min(duration, seconds(value)))
+    const next = edge === 'start'
+      ? { start: pos, end: Math.min(pos + 30, end <= pos ? duration : end) }
+      : { start: Math.max(0, pos - 30, start >= pos ? 0 : start), end: pos }
+    if (next.start < next.end) onChange?.({ start: seconds(next.start), end: seconds(next.end) })
+  }
+  const listen = () => {
+    if (listening) return stop()
+    const media = player.current
+    if (!media) return
+    media.currentTime = start
+    setListening(true)
+    void media.play().catch(() => setListening(false))
+  }
+  const props = {
+    src: buildMediaUrl(source.path),
+    controls: true,
+    preload: 'metadata',
+    ref: (media: HTMLMediaElement | null) => { player.current = media },
+    onLoadedMetadata: () => {
+      const value = player.current?.duration
+      if (value && Number.isFinite(value)) setDuration(seconds(value))
+    },
+    onTimeUpdate: () => {
+      if (listening && player.current && player.current.currentTime >= end) stop()
+    },
+    onPause: () => setListening(false),
+    onError: () => setError(true)
+  }
+  return (
+    <div className="space-y-3">
+      {/\.(mp4|mov|webm|avi|mkv)$/i.test(source.path)
+        ? <video {...props} playsInline className="max-h-52 w-full rounded-lg bg-black" />
+        : <audio {...props} className="h-10 w-full" />}
+      {error && <p className="text-xs text-amber-600">当前播放器无法预览此格式。可换用 WAV 或 MP4，或继续提取音轨。</p>}
+      {onChange && duration > 0 && (
+        <>
+          <div className="grid grid-cols-2 gap-3">
+            {(['start', 'end'] as const).map((edge) => (
+              <div key={edge} className="space-y-1.5">
+                <label className="text-sm">
+                  {edge === 'start' ? '开始时间' : '结束时间'}（秒）
+                  <input type="number" min={0} max={duration} step={0.01}
+                    className={cn(field, 'mt-1')}
+                    value={edge === 'start' ? start : end}
+                    onChange={(e) => edit(edge, e.target.valueAsNumber)} />
+                </label>
+                <Button size="sm" variant="secondary" onClick={() => edit(edge, player.current?.currentTime ?? 0)}>
+                  {edge === 'start' ? '从当前位置开始' : '到当前位置结束'}
+                </Button>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="secondary" onClick={listen}>{listening ? '停止试听' : '试听选段'}</Button>
+            <Button size="sm" variant="secondary" disabled={!clip} onClick={() => { stop(); onChange() }}>重置</Button>
+            <span className="text-xs text-muted-foreground">已选 {seconds(end - start)} 秒，最长 30 秒</span>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+function VoiceControls({ model, value, update, transcribe }: {
+  model: StudioVoiceModel
+  value: StudioVoiceOptions
+  update: (options: StudioVoiceOptions) => void
+  transcribe?: () => void
+}) {
+  const supports = (key: string) => model.options.includes(key)
+  const allowStyle = (model.family === 'cosyvoice3' && supports('instruct')) ||
+    (model.family === 'voxcpm2' && (supports('reference_text') || supports('ultimate_clone')))
+  const vector = value.emotionVector
+  const mode = vector ? 'vector' : value.emotionText !== undefined ? 'text' : 'default'
+  return (
+    <>
+      {(model.referenceRequired || supports('reference_text')) && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-sm font-medium" htmlFor="reference-script">
+              参考片段原文{model.referenceRequired ? '（必填）' : '（选填）'}
+            </label>
+            {transcribe && <Button size="sm" variant="secondary" disabled={!!value.referenceText?.trim()} onClick={transcribe}>识别选段原文</Button>}
+          </div>
+          <textarea id="reference-script" className={field} maxLength={1000}
+            placeholder="只填写所选片段中实际说出的话" value={value.referenceText ?? ''}
+            onChange={(e) => update({ referenceText: e.target.value })} />
+        </div>
+      )}
+      {supports('language') && model.languages.length > 0 && (
+        <label className="block text-sm font-medium">
+          配音语言
+          <select className={cn(field, 'mt-1')} value={value.language ?? 'auto'} onChange={(e) => update({ language: e.target.value })}>
+            <option value="auto">自动识别</option>
+            {model.languages.filter((lang) => lang !== 'auto').map((lang) => <option key={lang} value={lang}>{languages[lang] ?? lang}</option>)}
+          </select>
+        </label>
+      )}
+      {allowStyle && (
+        <label className="block text-sm font-medium">
+          风格说明（选填）
+          <input className={cn(field, 'mt-1')} placeholder="轻声讲述，语速稍慢" value={value.style ?? ''}
+            maxLength={model.family === 'voxcpm2' ? 100 : 200} onChange={(e) => update({ style: e.target.value })} />
+        </label>
+      )}
+      {(supports('emotion_vector') || supports('emotion_text')) && (
+        <label className="block text-sm font-medium">
+          配音情绪
+          <select className={cn(field, 'mt-1')} value={mode} onChange={(e) => update({
+            emotionVector: e.target.value === 'vector' ? singleEmotion(7) : undefined,
+            emotionText: e.target.value === 'text' ? '' : undefined,
+            emotionAlpha: undefined,
+            randomEmotion: undefined
+          })}>
+            <option value="default">跟随参考人声</option>
+            {supports('emotion_text') && <option value="text">文字描述</option>}
+            {supports('emotion_vector') && <option value="vector">选择和混合情绪</option>}
+          </select>
+        </label>
+      )}
+      {mode === 'text' && (
+        <input className={field} aria-label="情绪描述" maxLength={200} placeholder="例如，重逢时的惊喜和感动"
+          value={value.emotionText} onChange={(e) => update({ emotionText: e.target.value })} />
+      )}
+      {vector && (
+        <div className="space-y-3 rounded-xl bg-[var(--studio-surface-2)] p-3">
+          <div className="flex flex-wrap gap-1.5">
+            {emotions.map((name, i) => (
+              <Button key={name} variant={vector[i] === 1 ? 'accent' : 'secondary'} size="sm"
+                onClick={() => update({ emotionVector: singleEmotion(i) })}>{name}</Button>
+            ))}
+          </div>
+          <details className="text-xs">
+            <summary className="cursor-pointer">混合比例 · 合计 {Math.round(vector.reduce((a, b) => a + b, 0) * 100)}%</summary>
+            <div className="mt-2 grid grid-cols-2 gap-3">
+              {emotions.map((name, index) => (
+                <label key={name}>{name} {Math.round(vector[index] * 100)}%
+                  <input type="range" className="block w-full" min={0} max={1} step={0.01}
+                    value={vector[index]} onChange={(e) => update({
+                      emotionVector: vector.map((v, i) => i === index ? e.target.valueAsNumber : v)
+                    })} />
+                </label>
+              ))}
+            </div>
+          </details>
+        </div>
+      )}
+      {mode !== 'default' && supports('emotion_alpha') && (
+        <label className="block text-sm">
+          情绪强度 {Math.round((value.emotionAlpha ?? 1) * 100)}%
+          <input className="mt-1 block w-full" type="range" min={0} max={1} step={0.01} value={value.emotionAlpha ?? 1}
+            onChange={(e) => update({ emotionAlpha: e.target.valueAsNumber })} />
+        </label>
+      )}
+      {mode !== 'default' && supports('use_random_emotion') && (
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={value.randomEmotion ?? false} onChange={(e) => update({ randomEmotion: e.target.checked })} />
+          随机变化情绪表达
+        </label>
+      )}
+      {(supports('duration_scale') || supports('seed')) && (
+        <details className="space-y-3 text-sm">
+          <summary className="cursor-pointer font-medium">更多配音设置</summary>
+          {supports('duration_scale') && (
+            <label className="block">
+              时长倍率 {(value.durationScale ?? 1).toFixed(2)}×
+              <input className="mt-1 block w-full" type="range" min={0.5} max={2} step={0.05}
+                value={value.durationScale ?? 1} onChange={(e) => update({ durationScale: e.target.valueAsNumber })} />
+              <span className="text-xs text-muted-foreground">小于 1 加快语速，大于 1 放慢语速</span>
+            </label>
+          )}
+          {supports('seed') && (
+            <label className="block">
+              随机种子
+              <input type="number" min={0} max={4294967295} step={1} value={value.seed ?? ''}
+                placeholder="留空使用模型默认值" className={cn(field, 'mt-1')}
+                onChange={(e) => update({ seed: e.target.value === '' ? undefined : e.target.valueAsNumber })} />
+            </label>
+          )}
+        </details>
+      )}
+    </>
+  )
+}
+
 function ResultPreview({
   result,
   reuse,
@@ -48,7 +261,7 @@ function ResultPreview({
 }: {
   result: StudioMediaResult
   busy: boolean
-  reuse: (action: 'asr' | 'mv') => void
+  reuse: (action: 'clone' | 'asr' | 'mv') => void
 }) {
   const pushToast = useStudioStore((s) => s.pushToast)
   const reveal = (path: string) =>
@@ -64,9 +277,12 @@ function ResultPreview({
           {new Date(result.createdAt).toLocaleString()}
         </span>
       </div>
-      {result.action === 'clone' && (
+      {(result.action === 'clone' || result.action === 'design') && (
         <audio controls className="w-full" src={buildMediaUrl(result.file)} />
       )}
+      {result.action === 'design' && result.instruction && <p className="break-words text-xs leading-5 text-muted-foreground">
+        {result.instruction}{result.seed != null && ' · 种子 ' + result.seed}
+      </p>}
       {result.action === 'mv' && (
         <video
           controls
@@ -87,8 +303,9 @@ function ResultPreview({
             {verb}SRT
           </Button>
         )}
-        {result.action === 'clone' && (
+        {(result.action === 'clone' || result.action === 'design') && (
           <>
+            {result.action === 'design' && <Button variant="secondary" size="sm" disabled={busy} onClick={() => reuse('clone')}>使用此音色配音</Button>}
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => reuse('asr')}>
               转字幕
             </Button>
@@ -108,6 +325,12 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
   const [audioMode, setAudioMode] = useState<(typeof audioModes)[number]>('clone')
   const active = section === 'audio' || section === 'mv'
   const mode: Action = section === 'mv' ? 'mv' : audioMode
+  const sharedDir = useStudioStore(s => s.config?.comfyuiModelsDir)
+  const seq = useRef(0)
+  const [instruction, setInstruction] = useState('成年女性，嗓音温暖清晰，语速舒缓，像在讲述一段旅行见闻。')
+  const [sample, setSample] = useState('清晨的第一班列车已经到站，带上行李，我们一起出发吧。')
+  const [seed, setSeed] = useState('42')
+  const seedError = !/^[0-9]{1,10}$/.test(seed) || Number(seed) > 4294967295
   const [kit, setKit] = useState<KitStatus>()
   const [sources, setSources] = useState<Partial<Record<Action, Asset>>>({})
   const [idea, setIdea] = useState('')
@@ -123,6 +346,13 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
   const estimate = duration > 0 ? Math.min(120, Math.max(2, Math.round(duration / pace))) : 0
   const [layout, setLayout] = useState<MvRequest['layout']>('16:9')
   const [text, setText] = useState('')
+  const [clip, setClip] = useState<Clip>()
+  const [voice, setVoice] = useState<StudioVoiceOptions>({})
+  const updateVoice = (options: StudioVoiceOptions) => setVoice((prev) => ({ ...prev, ...options }))
+  const updateClip = (next?: Clip) => {
+    setClip(next)
+    updateVoice({ referenceText: undefined })
+  }
   const [recent, setRecent] = useState<GenerationRecord[]>([])
   const [results, setResults] = useState<StudioMediaResult[]>([])
   const [selected, setSelected] = useState('')
@@ -141,29 +371,37 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
     return () => window.clearInterval(timer)
   }, [busy])
   const refresh = useCallback(async () => {
-    try {
-      const [status, saved, history] = await Promise.all([
-        telaApi.getKitStatus(),
-        telaApi.listStudioMedia(),
-        telaApi.listGenerationHistory({ status: 'succeeded', limit: 50 })
-      ])
-      setKit(status)
-      setRecent(history.items.filter((item) => item.outputRelPath))
-      setResults(saved.filter((item) => Object.prototype.hasOwnProperty.call(modes, item.action)))
-    } catch (err) {
-      setError(message(err))
-    }
+    const id = ++seq.current
+    const report = (err: unknown) => { if (seq.current === id) setError(message(err)) }
+    await Promise.all([
+      telaApi.getKitStatus().then(status => {
+        if (seq.current === id) setKit(status)
+      }).catch(err => {
+        if (seq.current === id) setKit(undefined)
+        report(err)
+      }),
+      telaApi.listStudioMedia().then(saved => {
+        if (seq.current === id) setResults(saved.filter(item => Object.prototype.hasOwnProperty.call(modes, item.action)))
+      }).catch(report),
+      telaApi.listGenerationHistory({ status: 'succeeded', limit: 50 }).then(history => {
+        if (seq.current === id) setRecent(history.items.filter(item => item.outputRelPath))
+      }).catch(report)
+    ])
   }, [setError])
   useEffect(() => {
-    if (active) void refresh()
-  }, [active, refresh])
+    if (active) {
+      setKit(undefined)
+      void refresh()
+    }
+    return () => { seq.current++ }
+  }, [active, refresh, sharedDir])
   if (!active) return null
 
   const source = sources[mode]
   const exports = results.filter((r) => (r.action === 'mv') === (mode === 'mv'))
   const result = exports.find((r) => r.file === selected) ?? exports[0]
-  const voices = results.filter((r) => r.action === 'clone')
-  const useVoice = (voice: StudioMediaResult, next: 'asr' | 'mv') => {
+  const voices = results.filter((r) => r.action === 'clone' || r.action === 'design')
+  const useVoice = (voice: StudioMediaResult, next: 'clone' | 'asr' | 'mv') => {
     if (busy) return
     setSources((prev) => ({
       ...prev,
@@ -174,21 +412,39 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
       setDuration(0)
       if (section !== 'mv') setHomeSection('mv')
     } else {
-      setAudioMode('asr')
+      if (next === 'clone') {
+        setClip(undefined)
+        updateVoice({ referenceText: voice.text })
+      }
+      setAudioMode(next)
     }
     setError('')
   }
   const audio = kit?.audio
+  const models = audio?.cloneModels
+  const model = voice.model ? models?.find((m) => m.id === voice.model) : models?.[0]
+  const audioDir = mode === 'design' ? audio?.designDir : mode === 'clone' && model === models?.[0] ? audio?.cloneDir : mode === 'asr' ? audio?.asrDir : undefined
+  const emotionWeight = voice.emotionVector?.reduce((sum, weight) => sum + weight, 0)
+  const voiceError = mode !== 'clone' || !audio?.clone ? ''
+    : !model && (models || voice.model || clip) ? '当前算力端不支持已选模型或选段，请重新选择配音模型或重置设置。'
+    : model?.referenceRequired && !voice.referenceText?.trim() ? '所选模型需要参考片段的原文。'
+    : voice.seed !== undefined && (!Number.isInteger(voice.seed) || voice.seed < 0 || voice.seed > 4294967295)
+      ? '随机种子需要填写 0 至 4294967295 的整数，或留空。'
+    : voice.emotionText !== undefined && !voice.emotionText.trim() ? '请描述配音情绪，或选择跟随参考人声。'
+    : emotionWeight !== undefined && (emotionWeight <= 0 || emotionWeight > 1.000001)
+      ? '请调整混合比例，情绪合计需要大于 0% 且不超过 100%。' : ''
   const needsLlm = mode === 'mv' && !kit?.llamaReady
   const needsVision = mode === 'mv' && hasImages && !!kit && !kit.llmMmprojPath
-  const missing =
+  const missing = mode === 'design' && !audio?.design ? 'tts/breeze-tts-2' :
     mode === 'clone' && !audio?.clone
       ? 'tts/IndexTTS2.5-GGUF'
       : mode === 'asr' && !audio?.asr
         ? 'Qwen3-ASR-1.7B-GGUF'
         : ''
   const noAlign = mode === 'asr' && !audio?.align
-  const engineError = !audio?.ffmpeg
+  const engineError = mode === 'design'
+    ? !audio?.designRuntime ? '当前算力端缺少 Breeze TTS 2 运行环境。请安装语音工作台或补齐 tools/breeze，然后重新检测。' : ''
+    : !audio?.ffmpeg
     ? '缺少 FFmpeg 或 FFprobe，请重新解压完整整合包。'
     : mode !== 'mv' && !audio.runtime
       ? '未找到 tools/audio 音频引擎，请重新解压完整整合包。'
@@ -198,6 +454,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
     if (key) setImage(key, asset)
     else {
       if (mode === 'mv') setDuration(0)
+      if (mode === 'clone') updateClip()
       setSources((prev) => ({ ...prev, [mode]: asset }))
     }
   }
@@ -217,15 +474,17 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
       setBusy(undefined)
     }
   }
-  const run = async () => {
-    if (!source || busy) return
+  const run = async (transcribe = false) => {
+    if (busy || (!transcribe && voiceError)) return
+    if (mode === 'design' && (transcribe || !instruction.trim() || !sample.trim() || seedError || !audio?.design || !audio.designRuntime)) return
+    if (mode !== 'design' && !source) return
     setElapsed(0)
-    setBusy(mode)
+    setBusy(transcribe ? 'asr' : mode)
     setError('')
     try {
       if (mode === 'mv') {
         const project = await telaApi.createMvProject({
-          source: source.path,
+          source: source!.path,
           layout,
           pace,
           idea: idea.trim(),
@@ -247,14 +506,20 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
         if (autoRender && videoReady) await studio.runBatch(project.shots.map((s) => s.id))
         return
       }
-      const saved = await telaApi.runStudioMedia({
-        action: mode,
-        source: source.path,
-        text: mode === 'clone' ? text.trim() : undefined
+      const saved = await telaApi.runStudioMedia(mode === 'design' ? {
+        action: 'design', source: '', instruction: instruction.trim(), text: sample.trim(), seed: Number(seed)
+      } : {
+        action: transcribe ? 'asr' : mode,
+        source: source!.path,
+        clipStart: mode === 'clone' && model ? clip?.start ?? 0 : undefined,
+        clipEnd: mode === 'clone' && model ? clip?.end : undefined,
+        voice: mode === 'clone' && model && !transcribe ? { ...voice, model: model.id } : undefined,
+        text: mode === 'clone' && !transcribe ? text.trim() : undefined
       })
+      if (transcribe) updateVoice({ referenceText: saved.text })
       setSelected(saved.file)
       setResults((prev) => [saved, ...prev.filter((item) => item.file !== saved.file)])
-      pushToast('success', modes[mode].title + '已完成')
+      pushToast('success', transcribe ? '已识别选段，请核对参考原文' : modes[mode].title + '已完成')
       await refresh()
     } catch (err) {
       setError(message(err))
@@ -272,7 +537,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
               {modes.mv.title}
             </h1>
           ) : (
-            <div className="flex gap-1 rounded-2xl bg-[var(--studio-surface-2)] p-1">
+            <div className="flex flex-wrap gap-1 rounded-2xl bg-[var(--studio-surface-2)] p-1">
               {audioModes.map((key) => {
                 const Icon = modes[key].icon
                 return (
@@ -314,6 +579,15 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
         </div>
         <div className="grid items-start gap-5 lg:grid-cols-[1.2fr_1fr]">
           <section className={cn(panel, 'min-w-0 space-y-5')}>
+            {audioDir && !engineError && (
+              <details className="text-xs text-muted-foreground">
+                <summary className="cursor-pointer text-emerald-600 dark:text-emerald-400">
+                  {mode === 'design' ? '已找到 Breeze TTS 2' : mode === 'clone' ? '已找到配音模型' : noAlign ? 'Qwen3 识别模型已就绪' : 'Qwen3 识别和字幕对齐模型已就绪'} · 查看目录
+                </summary>
+                <p className="mt-2 break-all">{audioDir}</p>
+                {mode === 'asr' && audio?.alignDir && <p className="mt-1 break-all">{audio.alignDir}</p>}
+              </details>
+            )}
             {kit && (engineError || missing || noAlign || needsLlm || needsVision) && (
               <div className="space-y-2 rounded-xl bg-amber-500/10 p-3 text-sm">
                 {engineError ? (
@@ -322,18 +596,19 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                   <>
                     {needsLlm && (
                       <p>
-                        AI 分镜需要本地提示词模型，请将 GGUF 主模型放入 <code>models/llm</code>{' '}
-                        后重新检测。
+                        {kit.llamaServerPath
+                          ? 'AI 分镜需要 GGUF 主模型。请在模型中心关联含 llm 子目录的共享模型库，或将主模型放入包内 models/llm 后重新检测。'
+                          : '未找到 llama-server，请检查整合包运行组件。'}
                       </p>
                     )}
                     {needsVision && (
-                      <p>读取参考图需要匹配的 mmproj 文件。请放入 <code>models/llm</code> 后重新检测。</p>
+                      <p>请将匹配的 mmproj 读图模型放在当前主模型所在的目录后重新检测。<code className="break-all">{kit.llmDir}</code></p>
                     )}
                     {missing && (
                       <p>
-                        缺少模型，请放入{' '}
-                        <code className="break-all">models/audio_models/{missing}</code>{' '}
-                        后重新检测。
+                        未找到{mode === 'design' ? '音色设计' : mode === 'clone' ? '配音' : '语音识别'}模型。请在「模型中心」关联包含
+                        <code className="break-all"> audio_models/{missing} </code>
+                        的共享模型目录，或把 GGUF 放入包内对应目录后点「重新检测」。
                       </p>
                     )}
                     {noAlign && (
@@ -345,7 +620,10 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                         。仅安装识别模型可导出 TXT。
                       </p>
                     )}
-                    <Button
+                    {(missing || noAlign || needsLlm) && (
+                      <Button size="sm" className="mr-2" onClick={() => setHomeSection('models')}>去模型中心关联</Button>
+                    )}
+                    {mode !== 'design' && <Button
                       size="sm"
                       variant="secondary"
                       onClick={() =>
@@ -355,18 +633,52 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                       }
                     >
                       夸克网盘下载模型
-                    </Button>
+                    </Button>}
                   </>
                 )}
               </div>
             )}
             <fieldset disabled={!!busy} className="min-w-0 space-y-3">
+              {mode === 'design' ? (
+                <div className="space-y-4">
+                  <div>
+                    <h2 className="font-semibold">Breeze TTS 2 · 音色设计</h2>
+                    <p className="mt-1 text-xs leading-5 text-muted-foreground">用文字描述想要的声音，无需上传参考录音。模型与生成音频仅限研究或非商业用途。</p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      ['自然旁白', '成年女性，嗓音温暖清晰，语速舒缓，像在讲述一段旅行见闻。'],
+                      ['清亮讲解', '成年女性，音色清亮，咬字利落，语速稍快，像在耐心讲解一个新发现。'],
+                      ['纪录片解说', '成年男性，中低音，声音沉稳厚实，语速稍慢，句尾收得轻，停顿自然。']
+                    ].map(([label, prompt]) => <Button type="button" key={label} variant="secondary" size="sm"
+                      aria-pressed={prompt === instruction} onClick={() => setInstruction(prompt)}>{label}</Button>)}
+                  </div>
+                  <label className="block text-sm font-semibold">音色描述
+                    <textarea value={instruction} maxLength={500} onChange={e => setInstruction(e.target.value)}
+                      placeholder="描述音高、音质、语速、口音和表达方式" className={cn(field, 'mt-2 min-h-24 resize-y font-normal')} />
+                  </label>
+                  <label className="block text-sm font-semibold">试听文案
+                    <textarea value={sample} maxLength={200} onChange={e => setSample(e.target.value)}
+                      placeholder="建议先写一段约 3 至 10 秒的短句" className={cn(field, 'mt-2 min-h-28 resize-y font-normal')} />
+                  </label>
+                  <div className="flex flex-wrap items-end gap-2">
+                    <label className="text-sm font-semibold">随机种子
+                      <input className={cn(field, 'mt-1 block w-44 font-normal')} inputMode="numeric" value={seed}
+                        onChange={e => setSeed(e.target.value)} maxLength={10} aria-invalid={seedError} />
+                    </label>
+                    <Button type="button" size="sm" variant="secondary" onClick={() => setSeed(String(Math.floor(Math.random() * 4294967296)))}>换一个种子</Button>
+                  </div>
+                  <p className={cn('text-xs', seedError ? 'text-amber-600' : 'text-muted-foreground')}>{seedError
+                    ? '请输入 0 至 4294967295 之间的整数。'
+                    : '建议先试听 3 至 10 秒。满意后点「使用此音色配音」，继续创作长文案。'}</p>
+                </div>
+              ) : <>
               <legend className="font-semibold">
                 {mode === 'clone' ? '参考人声' : mode === 'mv' ? 'MV 音轨' : '待识别素材'}
               </legend>
               <p className="text-sm leading-relaxed text-muted-foreground">
                 {mode === 'clone'
-                  ? '使用本人或已获授权的清晰单人录音，最多取前 30 秒。'
+                  ? model ? '使用本人或已获授权的清晰单人录音。默认取前 30 秒，可试听并更换选段。' : '使用本人或已获授权的清晰单人录音，最多取前 30 秒。'
                   : mode === 'mv'
                     ? '选择 1 秒至 10 分钟的歌曲或配乐，生成的 MV 会保留原声。做旁白短片时也可选用配音。'
                     : '从音频或视频的第一条音轨提取人声，保存识别文本和可用字幕。'}
@@ -407,6 +719,9 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                   <div className="truncate text-sm font-medium" title={source.path}>
                     {source.label}
                   </div>
+                  {mode === 'clone' ? (
+                    <ReferenceClip key={source.path} source={source} clip={clip} onChange={model ? updateClip : undefined} />
+                  ) : (
                   <audio
                     className="h-10 w-full"
                     controls
@@ -418,6 +733,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                     }}
                     src={buildMediaUrl(source.path)}
                   />
+                  )}
                 </div>
               )}
               {mode === 'mv' && (
@@ -586,6 +902,27 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
               )}
               {mode === 'clone' && (
                 <>
+                  {!!models?.length && (
+                    <label className="block text-sm font-medium">
+                      配音模型
+                      <select className={cn(field, 'mt-1')} value={model?.id ?? ''}
+                        onChange={(e) => {
+                          const next = models.find((m) => m.id === e.target.value)
+                          const keep = next?.referenceRequired || next?.options.includes('reference_text')
+                          setVoice({ model: e.target.value, referenceText: keep ? voice.referenceText : undefined })
+                        }}>
+                        {!model && <option disabled value="">请重新选择配音模型</option>}
+                        {models.map((m) => <option key={m.id} value={m.id}>{m.id}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {model && (
+                    <VoiceControls model={model} value={voice} update={(options) => updateVoice({ ...options, model: model.id })}
+                      transcribe={source && audio?.asr && !engineError ? () => void run(true) : undefined} />
+                  )}
+                  {!model && (voice.model || clip) && (
+                    <Button size="sm" variant="secondary" onClick={() => { setVoice({}); setClip(undefined) }}>重置配音设置</Button>
+                  )}
                   <div className="flex justify-between pt-2">
                     <label className="font-semibold" htmlFor="voice-script">
                       配音文案
@@ -602,7 +939,9 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                   />
                 </>
               )}
+              </>}
             </fieldset>
+            {voiceError && <p role="alert" className="text-sm text-amber-600">{voiceError}</p>}
             {error && (
               <p role="alert" className="select-text break-words text-sm text-red-500">
                 {error}
@@ -617,8 +956,8 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                   !kit ||
                   !!engineError ||
                   !!missing ||
-                  !source ||
-                  (mode === 'clone' && !text.trim()) ||
+                  (mode === 'design' ? seedError || !instruction.trim() || !sample.trim() : !source) ||
+                  (mode === 'clone' && (!text.trim() || !!voiceError)) ||
                   (mode === 'mv' && (needsLlm || needsVision || !idea.trim()))
                 }
                 onClick={() => void run()}
@@ -635,7 +974,7 @@ export function StudioMediaView({ section }: { section: HomeSection }) {
                           ? '创建项目并逐镜生成'
                           : modes[mode].submit}
               </Button>
-              {busy === mode && (
+              {(busy === mode || (mode === 'clone' && busy === 'asr')) && (
                 <Button
                   variant="secondary"
                   onClick={() => void telaApi.cancelRenderJobs().catch((e) => setError(message(e)))}

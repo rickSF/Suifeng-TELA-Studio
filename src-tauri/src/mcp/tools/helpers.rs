@@ -1,6 +1,9 @@
 //! MCP 工具通用参数提取、远程媒体拉取与 @别名 提示词归一化
 
+use std::cmp::Reverse;
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
@@ -36,24 +39,149 @@ pub(super) fn is_http_url(raw: &str) -> bool {
     low.starts_with("http://") || low.starts_with("https://")
 }
 
-/// 将远程 HTTP/HTTPS 媒体流式下载落盘至 `data/uploads/`（严禁 base64，限 500 MB）
+/// 判断 IPv4 地址是否属于回环、内网、链路本地（含云元数据 169.254.169.254）、CGNAT 或保留网段
+pub(crate) fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF Protocol Assignments
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
+        || o[0] >= 240 // Reserved / Future use
+}
+
+/// 判断 IPv6 地址（含 IPv4-mapped 如 `::ffff:127.0.0.1` / `::ffff:169.254.169.254`）是否禁止 SSRF 访问
+pub(crate) fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segs = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // Unique local fc00::/7
+        || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        || (segs[0] & 0xffc0) == 0xfec0 // Site-local deprecated fec0::/10
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+}
+
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+pub(crate) async fn validate_remote_url(raw_url: &str) -> AppResult<(reqwest::Url, String, Vec<SocketAddr>)> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|e| AppError::msg(format!("无效远程媒体 URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::msg("仅允许使用 http:// 或 https:// 协议拉取远程媒体"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::msg("远程媒体 URL 禁止携带嵌入式账号密码"));
+    }
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| AppError::msg("远程媒体 URL 缺少主机名"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let low_host = host_str.to_ascii_lowercase();
+    if low_host == "localhost"
+        || low_host.ends_with(".localhost")
+        || low_host.ends_with(".local")
+        || low_host.ends_with(".internal")
+    {
+        return Err(AppError::msg(format!(
+            "出于 SSRF 安全限制，禁止访问本地或内网域名: {host_str}"
+        )));
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| AppError::msg("无法解析远程端口"))?;
+
+    if let Ok(literal_ip) = host_str.parse::<IpAddr>() {
+        if is_blocked_ip(literal_ip) {
+            return Err(AppError::msg(format!(
+                "出于 SSRF 安全限制，禁止访问回环、内网或云元数据地址: {literal_ip}"
+            )));
+        }
+        return Ok((parsed, host_str, vec![SocketAddr::new(literal_ip, port)]));
+    }
+
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_str.as_str(), port))
+        .await
+        .map_err(|e| AppError::msg(format!("解析远程主机 DNS 失败: {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(AppError::msg("远程主机 DNS 未返回可用地址"));
+    }
+    for addr in &resolved {
+        if is_blocked_ip(addr.ip()) {
+            return Err(AppError::msg(format!(
+                "出于 SSRF 安全限制，目标域名解析到受限地址（{}），已阻断访问",
+                addr.ip()
+            )));
+        }
+    }
+    Ok((parsed, host_str, resolved))
+}
+
+/// 将远程 HTTP/HTTPS 媒体流式下载落盘至 `data/uploads/`（防 SSRF + 逐跳校验重定向 + 严禁 base64，限 500 MB）
 pub(super) async fn download_remote_media_to_uploads(
     paths: &AppPaths,
     url: &str,
     default_ext: &str,
 ) -> AppResult<PathBuf> {
     const MAX_BYTES: u64 = 500 * 1024 * 1024;
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(180))
-        .user_agent("TELA-Studio-MCP/0.1")
-        .build()?;
+    const MAX_REDIRECTS: usize = 5;
 
-    let resp = client
-        .get(url.trim())
-        .send()
-        .await
-        .map_err(|e| AppError::msg(format!("下载远程媒体失败: {e}")))?;
+    let mut current_url = url.trim().to_string();
+    let mut final_url = current_url.clone();
+    let resp = {
+        let mut hops = 0usize;
+        loop {
+            let (parsed, host, addrs) = validate_remote_url(&current_url).await?;
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&host, &addrs)
+                .connect_timeout(std::time::Duration::from_secs(20))
+                .timeout(std::time::Duration::from_secs(180))
+                .user_agent("TELA-Studio-MCP/0.1")
+                .build()?;
+
+            let r = client
+                .get(parsed.clone())
+                .send()
+                .await
+                .map_err(|e| AppError::msg(format!("下载远程媒体失败: {e}")))?;
+
+            if r.status().is_redirection() {
+                if hops >= MAX_REDIRECTS {
+                    return Err(AppError::msg("远程媒体重定向次数过多"));
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| AppError::msg("远程重定向缺少 Location 头"))?;
+                let next_url = parsed
+                    .join(loc)
+                    .map_err(|e| AppError::msg(format!("解析远程重定向地址失败: {e}")))?;
+                current_url = next_url.to_string();
+                final_url = current_url.clone();
+                hops += 1;
+                continue;
+            }
+            break r;
+        }
+    };
+
     if !resp.status().is_success() {
         return Err(AppError::msg(format!(
             "下载远程媒体失败: HTTP {}",
@@ -66,7 +194,13 @@ pub(super) async fn download_remote_media_to_uploads(
         }
     }
 
-    let url_path = url.split('?').next().unwrap_or(url);
+    let url_path = final_url
+        .split('#')
+        .next()
+        .unwrap_or(&final_url)
+        .split('?')
+        .next()
+        .unwrap_or(&final_url);
     let url_ext = Path::new(url_path)
         .extension()
         .and_then(|s| s.to_str())
@@ -127,7 +261,8 @@ pub(super) async fn download_remote_media_to_uploads(
     Ok(dest)
 }
 
-/// 若参数为 `http(s)://` URL，则先流式下载到暂存目录并转为 `outputs/quick/inputs/` 安全相对路径（同时自动回收暂存文件）
+/// 若参数为 `http(s)://` URL，则先流式下载到暂存目录并转为 `outputs/quick/inputs/` 安全相对路径（同时自动回收暂存文件）；
+/// 若为本地路径，则强制校验必须位于受控目录（`data/uploads`、`projects`、`outputs`）内。
 pub(super) async fn resolve_quick_mcp_input(
     paths: &AppPaths,
     raw: Option<String>,
@@ -142,7 +277,11 @@ pub(super) async fn resolve_quick_mcp_input(
         paths.cleanup_uploaded_temp_file(&downloaded);
         Ok(Some(staged))
     } else {
-        Ok(Some(val))
+        let safe_abs = paths.resolve_server_input_path(&val)?;
+        let out = paths
+            .to_rel_path(&safe_abs)
+            .unwrap_or_else(|| safe_abs.to_string_lossy().to_string());
+        Ok(Some(out))
     }
 }
 
@@ -214,14 +353,14 @@ pub fn normalize_prompt_alias_mentions(
         return prompt.to_string();
     }
     // 按别名长度降序排序，避免短别名抢匹配长别名前缀
-    alias_pairs.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
+    alias_pairs.sort_by_key(|a| Reverse(a.0.chars().count()));
 
     let mut lower_map: BTreeMap<String, String> = BTreeMap::new();
     let mut escaped_parts = Vec::new();
     for (k, v) in alias_pairs {
         let low = k.to_lowercase();
-        if !lower_map.contains_key(&low) {
-            lower_map.insert(low, v);
+        if let Entry::Vacant(e) = lower_map.entry(low) {
+            e.insert(v);
             escaped_parts.push(regex::escape(&k));
         }
     }

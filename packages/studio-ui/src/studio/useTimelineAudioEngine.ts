@@ -13,6 +13,8 @@ export interface TimelineAudioEngineParams {
   playbackRate: number
   masterMuted: boolean
   masterVolume: number
+  /** 当主画面正在缓冲或用户拖拽标尺时挂起音频，避免时间冻结导致反复重定位卡顿 */
+  suspended?: boolean
 }
 
 interface ManagedClipNode {
@@ -20,6 +22,9 @@ interface ManagedClipNode {
   el: HTMLAudioElement
   gainNode: GainNode | null
   sourceNode: MediaElementAudioSourceNode | null
+  pendingSeekSec: number | null
+  playInFlight: boolean
+  wasActive: boolean
 }
 
 /**
@@ -36,7 +41,8 @@ export function useTimelineAudioEngine({
   getGlobalSec,
   playbackRate,
   masterMuted,
-  masterVolume
+  masterVolume,
+  suspended = false
 }: TimelineAudioEngineParams) {
   const ctxRef = useRef<AudioContext | null>(null)
   const poolRef = useRef<Map<string, ManagedClipNode>>(new Map())
@@ -50,7 +56,8 @@ export function useTimelineAudioEngine({
     getGlobalSec,
     playbackRate,
     masterMuted,
-    masterVolume
+    masterVolume,
+    suspended
   })
   paramsRef.current = {
     tracks,
@@ -61,7 +68,8 @@ export function useTimelineAudioEngine({
     getGlobalSec,
     playbackRate,
     masterMuted,
-    masterVolume
+    masterVolume,
+    suspended
   }
 
   const ensureAudioContext = useCallback((): AudioContext | null => {
@@ -135,11 +143,20 @@ export function useTimelineAudioEngine({
     const p = paramsRef.current
     const pool = poolRef.current
 
-    if (!p.active || !p.isPlaying || p.tracks.length === 0) {
+    if (!p.active || !p.isPlaying || p.suspended || p.tracks.length === 0) {
       for (const node of pool.values()) {
+        node.wasActive = false
+        node.pendingSeekSec = null
         if (!node.el.paused) node.el.pause()
       }
+      if (ctxRef.current && ctxRef.current.state === 'running') {
+        void ctxRef.current.suspend().catch(() => {})
+      }
       return
+    }
+
+    if (ctxRef.current && ctxRef.current.state === 'suspended') {
+      void ctxRef.current.resume().catch(() => {})
     }
 
     const curSec = p.getGlobalSec ? p.getGlobalSec() : p.globalSec
@@ -170,7 +187,32 @@ export function useTimelineAudioEngine({
         }
       }
 
-      const created: ManagedClipNode = { url, el, gainNode, sourceNode }
+      const created: ManagedClipNode = {
+        url,
+        el,
+        gainNode,
+        sourceNode,
+        pendingSeekSec: null,
+        playInFlight: false,
+        wasActive: false
+      }
+
+      el.addEventListener('loadedmetadata', () => {
+        if (created.pendingSeekSec !== null) {
+          const target = created.pendingSeekSec
+          created.pendingSeekSec = null
+          try {
+            const safe =
+              Number.isFinite(el.duration) && el.duration > 0
+                ? Math.min(Math.max(0, el.duration - 0.01), target)
+                : target
+            el.currentTime = safe
+          } catch {
+            // ignore
+          }
+        }
+      })
+
       pool.set(clip.id, created)
       return created
     }
@@ -194,46 +236,68 @@ export function useTimelineAudioEngine({
         const targetSrcTime = Math.max(0, (clip.trimStartSec || 0) + localOffset)
 
         const fadeIn =
-          clip.fadeInSec > 0.01 ? Math.max(0, Math.min(1, localOffset / clip.fadeInSec)) : 1
+          clip.fadeInSec > 0.01 ? Math.pow(Math.max(0, Math.min(1, localOffset / clip.fadeInSec)), 0.85) : 1
         const remain = Math.max(0, clip.durationSec - localOffset)
         const fadeOut =
-          clip.fadeOutSec > 0.01 ? Math.max(0, Math.min(1, remain / clip.fadeOutSec)) : 1
+          clip.fadeOutSec > 0.01 ? Math.pow(Math.max(0, Math.min(1, remain / clip.fadeOutSec)), 0.85) : 1
         const effGain = p.masterMuted
           ? 0
           : Math.max(0, Math.min(2, (clip.volume ?? 1) * trackVol * p.masterVolume * fadeIn * fadeOut))
 
         if (node.gainNode && ctxRef.current) {
-          node.gainNode.gain.setTargetAtTime(effGain, ctxRef.current.currentTime, 0.015)
+          if (!node.wasActive) {
+            node.gainNode.gain.cancelScheduledValues(ctxRef.current.currentTime)
+            node.gainNode.gain.setValueAtTime(effGain, ctxRef.current.currentTime)
+          } else {
+            node.gainNode.gain.setTargetAtTime(effGain, ctxRef.current.currentTime, 0.015)
+          }
           node.el.volume = 1
           node.el.muted = false
         } else {
           node.el.muted = p.masterMuted || effGain <= 0.001
           node.el.volume = Math.max(0, Math.min(1, effGain))
         }
+        node.wasActive = true
 
         if (Math.abs(node.el.playbackRate - p.playbackRate) > 0.01) {
           node.el.playbackRate = p.playbackRate
         }
 
+        // 等待元数据就绪后再定位与起播，防止冷音频每帧（60fps）重复触发 play() 风暴或从 0 秒爆音跳播
+        if (node.el.readyState < 1) {
+          node.pendingSeekSec = targetSrcTime
+          continue
+        }
+
         const drift = Math.abs((node.el.currentTime || 0) - targetSrcTime)
-        if (node.el.paused || drift > 0.16) {
+        if ((node.el.paused || drift > 0.18) && !node.el.seeking) {
           try {
-            if (node.el.readyState >= 1 || !Number.isNaN(targetSrcTime)) {
-              node.el.currentTime = targetSrcTime
-            }
+            const safe =
+              Number.isFinite(node.el.duration) && node.el.duration > 0
+                ? Math.min(Math.max(0, node.el.duration - 0.01), targetSrcTime)
+                : targetSrcTime
+            node.el.currentTime = safe
           } catch {
-            // ignore seek before metadata ready
+            // ignore seek error
           }
         }
-        if (node.el.paused) {
-          void node.el.play().catch(() => {})
+        if (node.el.paused && !node.playInFlight) {
+          node.playInFlight = true
+          void node.el
+            .play()
+            .catch(() => {})
+            .finally(() => {
+              node.playInFlight = false
+            })
         }
       }
     }
 
     for (const [clipId, node] of pool.entries()) {
-      if (!activeIds.has(clipId) && !node.el.paused) {
-        node.el.pause()
+      if (!activeIds.has(clipId)) {
+        node.wasActive = false
+        node.pendingSeekSec = null
+        if (!node.el.paused) node.el.pause()
       }
     }
   }, [ensureAudioContext])
@@ -241,7 +305,7 @@ export function useTimelineAudioEngine({
   // 当播放开启且使用 getGlobalSec 时，用独立 RAF 循环同步多轨音频，完全不触发 React 渲染
   useEffect(() => {
     syncOnce()
-    if (!active || !isPlaying || tracks.length === 0 || !getGlobalSec) return
+    if (!active || !isPlaying || suspended || tracks.length === 0 || !getGlobalSec) return
     let rafId = 0
     const tick = () => {
       syncOnce()
@@ -249,5 +313,5 @@ export function useTimelineAudioEngine({
     }
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [active, isPlaying, tracks, playbackRate, masterMuted, masterVolume, globalSec, getGlobalSec, syncOnce])
+  }, [active, isPlaying, suspended, tracks, playbackRate, masterMuted, masterVolume, globalSec, getGlobalSec, syncOnce])
 }

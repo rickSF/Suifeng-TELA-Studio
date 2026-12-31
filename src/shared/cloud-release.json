@@ -1,0 +1,10 @@
+{
+  "schema": "suifeng.cloud.v1",
+  "feed": "https://raw.githubusercontent.com/rickSF/Suifeng-TELA-Studio/main/catalog/v1.json",
+  "publicKey": "m+KoCkubmEFLsSKIKkze9yvPJWjPDUD7BjdnGd1miwo=",
+  "client": 120009,
+  "protocol": "suifeng-studio/1",
+  "reservedXgc": [
+    "f06bf1e8-1e08-4884-9f83-acecd07893c0"
+  ]
+}

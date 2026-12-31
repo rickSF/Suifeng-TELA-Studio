@@ -38,10 +38,16 @@ export interface MentionPromptEditorProps {
   defaultHeight?: number
   minHeight?: number
   maxHeight?: number
-  canInsertMention?: (tag: string, pendingTags?: string[]) => { ok: boolean; reason?: string }
+  canInsertMention?: (
+    tag: string,
+    pendingTags?: string[],
+    replacedTags?: string[]
+  ) => { ok: boolean; reason?: string }
   onBlocked?: (reason: string) => void
   onSelectMention?: (item: SharedMentionItem) => void
   externalInsert?: { tag: string; nonce: number } | null
+  /** 外部插入请求消费完成后回调，供调用方清理 store 里的挂起引用 */
+  onExternalInsertHandled?: () => void
 }
 
 const HOVER_CARD_WIDTH = 224
@@ -272,14 +278,17 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       canInsertMention,
       onBlocked,
       onSelectMention,
-      externalInsert
+      externalInsert,
+      onExternalInsertHandled
     },
     ref
   ) => {
     const rootRef = useRef<HTMLDivElement | null>(null)
     const editorBoxRef = useRef<HTMLDivElement | null>(null)
     const menuPortalRef = useRef<HTMLDivElement | null>(null)
+    const menuListRef = useRef<HTMLDivElement | null>(null)
     const editorRef = useRef<HTMLDivElement | null>(null)
+    const resizeCleanupRef = useRef<(() => void) | null>(null)
     const lastEmittedRef = useRef<string>(value || '')
     const savedRangeRef = useRef<Range | null>(null)
     const triggerRef = useRef<{ node: Text; atOffset: number; endOffset: number } | null>(null)
@@ -532,6 +541,10 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       undoStackRef.current = [{ value: normalized, caret: normalized.length }]
       redoStackRef.current = []
       lastHistoryKindRef.current = 'init'
+      triggerRef.current = null
+      setMenuOpen(false)
+      setMenuFilter('')
+      setHoverPreview(null)
       const hadFocus = Boolean(el && document.activeElement === el)
       const prevCaret = hadFocus && el ? getLogicalCaretOffset(el) : null
       rebuildDomFromValue(normalized)
@@ -639,11 +652,26 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       window.addEventListener('blur', clearHoverPreview)
       return () => {
         clearHoverPreview()
+        resizeCleanupRef.current?.()
+        resizeCleanupRef.current = null
         window.removeEventListener('pointerdown', onOutside)
         window.removeEventListener('scroll', clearHoverPreview, true)
         window.removeEventListener('blur', clearHoverPreview)
       }
     }, [clearHoverPreview])
+
+    // 键盘上下键导航 @ 弹出菜单时自动将高亮项滚动至可视区，并在过滤项缩减时钳制索引
+    useEffect(() => {
+      if (!menuOpen) return
+      if (filteredMentions.length > 0 && activeIdx >= filteredMentions.length) {
+        setActiveIdx(filteredMentions.length - 1)
+        return
+      }
+      const listEl = menuListRef.current
+      if (!listEl) return
+      const activeBtn = listEl.querySelector<HTMLElement>(`[data-mention-idx="${activeIdx}"]`)
+      activeBtn?.scrollIntoView({ block: 'nearest' })
+    }, [menuOpen, activeIdx, filteredMentions.length])
 
     const recordHistory = useCallback((nextVal: string, nextCaret: number, structural: boolean) => {
       const stack = undoStackRef.current
@@ -803,14 +831,42 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       return r
     }
 
+    const extractTagsInRange = useCallback((range: Range | null): string[] => {
+      if (!range || range.collapsed) return []
+      try {
+        const text = serializeNode(range.cloneContents(), false)
+        const matches = text.match(/<(Picture|Video|Audio)\s+\d+\s*>/gi)
+        return matches ? Array.from(matches) : []
+      } catch {
+        return []
+      }
+    }, [])
+
+    const getActiveReplacedTags = useCallback((): string[] => {
+      const el = editorRef.current
+      if (!el) return []
+      const sel = window.getSelection()
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        return extractTagsInRange(sel.getRangeAt(0))
+      }
+      if (
+        savedRangeRef.current &&
+        !savedRangeRef.current.collapsed &&
+        el.contains(savedRangeRef.current.commonAncestorContainer)
+      ) {
+        return extractTagsInRange(savedRangeRef.current)
+      }
+      return []
+    }, [extractTagsInRange])
+
     const checkTextTagsAllowed = useCallback(
-      (text: string): { ok: boolean; reason?: string } => {
+      (text: string, replacedTags?: string[]): { ok: boolean; reason?: string } => {
         if (!canInsertMention || !text) return { ok: true }
         const matches = text.match(/<(Picture|Video|Audio)\s+\d+\s*>/gi)
         if (!matches?.length) return { ok: true }
         const accepted: string[] = []
         for (const tag of matches) {
-          const res = canInsertMention(tag, accepted)
+          const res = canInsertMention(tag, accepted, replacedTags)
           if (!res.ok) return res
           accepted.push(tag)
         }
@@ -821,8 +877,12 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
 
     const insertTagAtCaret = useCallback(
       (tag: string) => {
+        const el = editorRef.current
+        if (!el) return
+        const hadTrigger = Boolean(triggerRef.current && el.contains(triggerRef.current.node))
+        const replacedTags = hadTrigger ? [] : getActiveReplacedTags()
         if (canInsertMention) {
-          const chk = canInsertMention(tag)
+          const chk = canInsertMention(tag, undefined, replacedTags)
           if (!chk.ok) {
             onBlocked?.(chk.reason || '已达到素材引用上限')
             setMenuOpen(false)
@@ -830,10 +890,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             return
           }
         }
-        const el = editorRef.current
-        if (!el) return
         el.focus()
-        const hadTrigger = Boolean(triggerRef.current && el.contains(triggerRef.current.node))
         const range = getInsertRange()
         if (!range) return
 
@@ -903,13 +960,14 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         const found = findMentionForTag(tag).item
         if (found) onSelectMention?.(found)
       },
-      [canInsertMention, onBlocked, styleChip, emitChange, findMentionForTag, onSelectMention]
+      [canInsertMention, getActiveReplacedTags, onBlocked, styleChip, emitChange, findMentionForTag, onSelectMention]
     )
 
     const insertTextAtCursor = useCallback(
       (text: string) => {
         if (!text) return
-        const chk = checkTextTagsAllowed(text)
+        const replacedTags = getActiveReplacedTags()
+        const chk = checkTextTagsAllowed(text, replacedTags)
         if (!chk.ok) {
           onBlocked?.(chk.reason || '已达到素材引用上限')
           setMenuOpen(false)
@@ -935,7 +993,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         setMenuOpen(false)
         emitChange(true)
       },
-      [checkTextTagsAllowed, onBlocked, insertTagAtCaret, buildFragmentFromText, emitChange]
+      [checkTextTagsAllowed, getActiveReplacedTags, onBlocked, insertTagAtCaret, buildFragmentFromText, emitChange]
     )
 
     const appendQuickPhrase = useCallback(
@@ -965,8 +1023,9 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       if (externalInsert && externalInsert.nonce !== lastExternalNonceRef.current) {
         lastExternalNonceRef.current = externalInsert.nonce
         insertTagAtCaret(externalInsert.tag)
+        onExternalInsertHandled?.()
       }
-    }, [externalInsert, insertTagAtCaret])
+    }, [externalInsert, insertTagAtCaret, onExternalInsertHandled])
 
     const checkAtTrigger = () => {
       const el = editorRef.current
@@ -1225,7 +1284,23 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
         if (adj) {
           e.preventDefault()
           if (adj.cleanNode) adj.cleanNode.data = adj.cleanNode.data.replace(/\u200B+$/, '')
+          const nextSib = adj.chip.nextSibling
+          const prevSib = adj.chip.previousSibling
+          const parent = adj.chip.parentNode
           adj.chip.remove()
+          if (prevSib) placeCaretAfterNode(prevSib)
+          else if (nextSib) placeCaretBeforeNode(nextSib)
+          else if (parent) {
+            const sel2 = window.getSelection()
+            if (sel2) {
+              const r = document.createRange()
+              r.setStart(parent, 0)
+              r.collapse(true)
+              sel2.removeAllRanges()
+              sel2.addRange(r)
+              savedRangeRef.current = r.cloneRange()
+            }
+          }
           if (editorRef.current) ensureTrailingSentinelBr(editorRef.current)
           emitChange(true)
           syncSelectedChips()
@@ -1331,16 +1406,17 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       e.preventDefault()
       const plain = e.clipboardData.getData('text/plain')
       if (!plain) return
-      const chk = checkTextTagsAllowed(plain)
-      if (!chk.ok) {
-        onBlocked?.(chk.reason || '粘贴内容包含的新引用将超出当前分镜上限')
-        return
-      }
       const el = editorRef.current
       const sel = window.getSelection()
       if (!el || !sel || sel.rangeCount === 0) return
       const range = sel.getRangeAt(0)
       if (!el.contains(range.commonAncestorContainer)) return
+      const replacedTags = extractTagsInRange(range)
+      const chk = checkTextTagsAllowed(plain, replacedTags)
+      if (!chk.ok) {
+        onBlocked?.(chk.reason || '粘贴内容包含的新引用将超出当前分镜上限')
+        return
+      }
       range.deleteContents()
       const frag = buildFragmentFromText(plain)
       const lastInserted = frag.lastChild
@@ -1360,6 +1436,65 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       ensureTrailingSentinelBr(el)
       emitChange(true)
       checkAtTrigger()
+    }
+
+    const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+      // 文件拖放交由外层工作台处理；文本/HTML 拖放统一纯文本净化并校验 @ 引用上限
+      if (e.dataTransfer?.types?.includes('Files')) return
+      e.preventDefault()
+      const plain = e.dataTransfer?.getData('text/plain') || ''
+      if (!plain) return
+      const el = editorRef.current
+      if (!el) return
+      let dropRange: Range | null = null
+      const docWithCaret = document as Document & {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null
+      }
+      if (typeof docWithCaret.caretRangeFromPoint === 'function') {
+        dropRange = docWithCaret.caretRangeFromPoint(e.clientX, e.clientY)
+      } else if (typeof docWithCaret.caretPositionFromPoint === 'function') {
+        const pos = docWithCaret.caretPositionFromPoint(e.clientX, e.clientY)
+        if (pos) {
+          const r = document.createRange()
+          r.setStart(pos.offsetNode, pos.offset)
+          r.collapse(true)
+          dropRange = r
+        }
+      }
+      if (!dropRange || !el.contains(dropRange.commonAncestorContainer)) {
+        dropRange = getInsertRange()
+      }
+      if (!dropRange) return
+      const chk = checkTextTagsAllowed(plain, extractTagsInRange(dropRange))
+      if (!chk.ok) {
+        onBlocked?.(chk.reason || '拖入内容包含的新引用将超出当前分镜上限')
+        return
+      }
+      el.focus()
+      dropRange.deleteContents()
+      const frag = buildFragmentFromText(plain)
+      const lastInserted = frag.lastChild
+      dropRange.insertNode(frag)
+      if (lastInserted) {
+        if (lastInserted.nodeType === Node.TEXT_NODE) {
+          const sel = window.getSelection()
+          if (sel) {
+            const r = document.createRange()
+            r.setStart(lastInserted, (lastInserted as Text).data.length)
+            r.collapse(true)
+            sel.removeAllRanges()
+            sel.addRange(r)
+            savedRangeRef.current = r.cloneRange()
+          }
+        } else {
+          placeCaretAfterNode(lastInserted)
+        }
+      }
+      ensureTrailingSentinelBr(el)
+      emitChange(true)
+      checkAtTrigger()
+      syncSelectedChips()
     }
 
     const handleCopyOrCut = (e: React.ClipboardEvent<HTMLDivElement>, isCut: boolean) => {
@@ -1519,11 +1654,17 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
       }
       const onUp = () => {
         setResizing(false)
+        cleanup()
+      }
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
+        if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null
       }
 
+      resizeCleanupRef.current?.()
+      resizeCleanupRef.current = cleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -1594,13 +1735,22 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             onMouseLeave={clearHoverPreview}
             onDoubleClick={handleDoubleClick}
             onScroll={clearHoverPreview}
-            onBlur={() => {
+            onBlur={(e) => {
               saveSelection()
               clearHoverPreview()
               clearSelectedChipStyles()
+              const nextFocus = e.relatedTarget as Node | null
+              if (
+                !nextFocus ||
+                (!menuPortalRef.current?.contains(nextFocus) && !rootRef.current?.contains(nextFocus))
+              ) {
+                setMenuOpen(false)
+                triggerRef.current = null
+              }
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
+            onDrop={handleDrop}
             onCopy={(e) => handleCopyOrCut(e, false)}
             onCut={(e) => handleCopyOrCut(e, true)}
             onCompositionStart={() => {
@@ -1691,8 +1841,19 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
             createPortal(
               <div
                 ref={menuPortalRef}
+                tabIndex={-1}
                 role="listbox"
                 aria-label="选择要引用的素材"
+                onBlur={(e) => {
+                  const nextFocus = e.relatedTarget as Node | null
+                  if (
+                    !nextFocus ||
+                    (!menuPortalRef.current?.contains(nextFocus) && !rootRef.current?.contains(nextFocus))
+                  ) {
+                    setMenuOpen(false)
+                    triggerRef.current = null
+                  }
+                }}
                 style={{
                   left: menuPos.left,
                   width: menuPos.width,
@@ -1700,7 +1861,7 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                   ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : {}),
                   transformOrigin: menuPos.placement === 'top' ? 'bottom center' : 'top center'
                 }}
-                className="fixed z-[150] rounded-xl border border-[var(--studio-border-strong)] bg-[var(--popover)] text-popover-foreground shadow-2xl overflow-hidden animate-in fade-in-0 zoom-in-95 duration-120"
+                className="fixed z-[150] rounded-xl border border-[var(--studio-border-strong)] bg-[var(--popover)] text-popover-foreground shadow-2xl overflow-hidden outline-none animate-in fade-in-0 zoom-in-95 duration-120"
               >
                 <div className="flex items-center justify-between border-b border-[var(--studio-border)] px-3.5 py-2 text-xs font-semibold text-muted-foreground">
                   <span>选择要引用的素材</span>
@@ -1721,14 +1882,22 @@ export const MentionPromptEditor = forwardRef<MentionPromptEditorHandle, Mention
                     {emptyMentionsText}
                   </div>
                 ) : (
-                  <div style={{ maxHeight: menuPos.maxListHeight }} className="overflow-y-auto overscroll-contain p-1.5">
+                  <div
+                    ref={menuListRef}
+                    style={{ maxHeight: menuPos.maxListHeight }}
+                    className="overflow-y-auto overscroll-contain p-1.5"
+                  >
                     {filteredMentions.map((item, idx) => {
-                      const check = canInsertMention ? canInsertMention(item.tag) : { ok: true }
+                      const check = canInsertMention
+                        ? canInsertMention(item.tag, undefined, triggerRef.current ? [] : getActiveReplacedTags())
+                        : { ok: true }
                       return (
                         <button
                           key={`${item.kind}:${item.slotNumber}`}
+                          data-mention-idx={idx}
                           type="button"
                           title={!check.ok ? check.reason : item.displayLabel}
+                          onMouseEnter={() => setActiveIdx(idx)}
                           onMouseDown={(e) => {
                             e.preventDefault()
                             insertTagAtCaret(item.tag)

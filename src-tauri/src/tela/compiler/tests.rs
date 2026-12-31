@@ -528,6 +528,9 @@ fn test_dub_mode_and_extend_audio_guards() {
     proj.pipeline.latent_upscaler = "h3_3d".into();
     proj.pipeline.use_turbo_lora = true;
     proj.pipeline.turbo_engine = "pih3_4step".into();
+    let error=compile_shot_video_request(&paths,&proj,0,&inv,"int8",None,Some("L:/src.mp4"));
+    assert!(error.err().unwrap().to_string().contains("人脸精修"));
+    proj.shots[0].facefix = false;
     let c_dub = compile_shot_video_request(
         &paths,
         &proj,
@@ -649,13 +652,15 @@ fn test_per_shot_seed_priority_and_global_plus_shot_mentions() {
     );
     assert_eq!(c2.effective_prompt, "<Picture 1> 走向 <Picture 2>");
 
-    // 4. 全局 + 分镜合计引用超过 9 张时严格截断在模型上限 9 张
+    // 4. 全局 + 分镜合计引用超过 9 张时严格截断在模型上限 9 张，且超限悬空标签被自动清理
     proj.shared.common_enabled = true;
     proj.shared.common_prompt = "<Picture 1> <Picture 2> <Picture 3> <Picture 4> <Picture 5>".into();
     proj.shots[0].prompt =
         "<Picture 6> <Picture 7> <Picture 8> <Picture 9> <Picture 10> <Picture 11>".into();
     let c3 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
     assert_eq!(c3.ref_image_rels.len(), 9);
+    assert!(!c3.effective_prompt.contains("<Picture 10>"));
+    assert!(!c3.effective_prompt.contains("<Picture 11>"));
 
     for f in created_files {
         let _ = std::fs::remove_file(f);
@@ -704,4 +709,166 @@ fn h3_frame_instructions_do_not_bind_unrelated_assets_or_keep_stale_times() {
     assert!(!both.contains("5.25"));
     assert_eq!(align_h3(&both, false, false, 7.50), base);
     assert_eq!(align_h3("custom", true, true, 2.), "custom");
+}
+
+#[test]
+fn test_v2v_source_video_offsets_video_mentions_and_enforces_cap() {
+    let paths = mock_paths();
+    let inv = mock_inventory("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    std::fs::create_dir_all(paths.projects_dir.join("p_v2v/assets")).unwrap();
+    let mut created = Vec::new();
+    let mut shared_vids = Vec::new();
+    for idx in 0..3usize {
+        let rel = format!("projects/p_v2v/assets/vid_{idx}.mp4");
+        let abs = paths.root_dir.join(&rel);
+        std::fs::write(&abs, b"fake").unwrap();
+        created.push(abs);
+        shared_vids.push(DirectorAsset {
+            id: format!("v_{idx}"),
+            kind: "video".into(),
+            slot_index: idx,
+            alias: format!("参考视频{}", idx + 1),
+            rel_path: rel,
+            original_name: None,
+            thumb_rel_path: None,
+        });
+    }
+
+    let mut proj = build_default_project(Some("V2VOffset".into()), Some("blank"), Some("16:9"));
+    proj.shared.videos = shared_vids;
+    proj.shots[0].mode = "v2v".into();
+    proj.shots[0].prompt = "参考 <Video 1> 动作与 <Video 2> 运镜，忽略 <Video 3>".into();
+
+    let compiled = compile_shot_video_request(
+        &paths,
+        &proj,
+        0,
+        &inv,
+        "int8",
+        None,
+        Some("L:/timeline_src.mp4"),
+    )
+    .unwrap();
+
+    // videos[0] 是源视频，videos[1..=2] 是前 2 个参考视频，总数严格 <= 3
+    let vids: Vec<String> = serde_json::from_value(compiled.body["videos"].clone()).unwrap();
+    assert_eq!(vids.len(), 3);
+    assert_eq!(vids[0], "L:/timeline_src.mp4");
+    assert!(vids[1].ends_with("vid_0.mp4"));
+    assert!(vids[2].ends_with("vid_1.mp4"));
+    // 提示词内 <Video 1> -> <Video 2>，<Video 2> -> <Video 3>，超限的 <Video 3> 被剔除
+    assert!(compiled.effective_prompt.contains("<Video 2>"));
+    assert!(compiled.effective_prompt.contains("<Video 3>"));
+    assert!(!compiled.effective_prompt.contains("<Video 1>"));
+    assert!(!compiled.effective_prompt.contains("<Video 4>"));
+
+    for f in created {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn test_manual_windowing_snapping_suppression_and_style_lora_cfg_fallback() {
+    let paths = mock_paths();
+    let inv = mock_inventory("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    let mut proj = build_default_project(Some("ManualWin".into()), Some("blank"), Some("16:9"));
+    proj.shots[0].prompt = "Long scenic dolly shot".into();
+    proj.shots[0].duration_sec = 20.0; // 481 frames
+    proj.pipeline.preset = "standard".into();
+    proj.pipeline.use_turbo_lora = false;
+    proj.pipeline.cfg = 5.0;
+    proj.pipeline.window_frames = 120; // 非 17k+5 -> 应自动对齐为 107
+    proj.pipeline.window_overlap = 20; // 非 17k+5 -> 应自动对齐为 22
+    // 挂载风格 LoRA（非 Turbo）：滑窗强制 CFG=1 时仍必须自动补装 Turbo LoRA
+    proj.shots[0].loras.push(crate::project::types::DirectorShotLora {
+        name: "cinematic_style.safetensors".into(),
+        strength: 0.7,
+        mode: "fold".into(),
+        active: true,
+    });
+
+    let c1 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    let o1: Vec<String> = serde_json::from_value(c1.body["options"].clone()).unwrap();
+    assert!(o1.iter().any(|o| o == "window-frames=107"), "opts: {o1:?}");
+    assert!(o1.iter().any(|o| o == "window-overlap=22"), "opts: {o1:?}");
+    assert!(
+        o1.iter().any(|o| o.contains("pika_h3_flex_ref2va")),
+        "style LoRA must not suppress CFG-1 turbo LoRA fallback: {o1:?}"
+    );
+    assert!(o1.iter().any(|o| o.contains("cinematic_style.safetensors")));
+
+    // 短镜（frames <= window_frames）不应触发滑窗
+    proj.shots[0].duration_sec = 3.0; // 73 frames <= 120
+    let c_short = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    let o_short: Vec<String> = serde_json::from_value(c_short.body["options"].clone()).unwrap();
+    assert!(!o_short.iter().any(|o| o.starts_with("window-frames=")));
+
+    // dub_mode 开启时即使配置了手动滑窗，也必须抑制 window-frames；且无源视频时必须明确报错
+    proj.shots[0].duration_sec = 20.0;
+    proj.shots[0].dub_mode = true;
+    assert!(compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).is_err());
+    let c_dub = compile_shot_video_request(
+        &paths,
+        &proj,
+        0,
+        &inv,
+        "int8",
+        None,
+        Some("L:/src.mp4"),
+    )
+    .unwrap();
+    let o_dub: Vec<String> = serde_json::from_value(c_dub.body["options"].clone()).unwrap();
+    assert!(!o_dub.iter().any(|o| o.starts_with("window-frames=")));
+
+    // Viggle Remake 开启时忽略分镜风格 LoRA，保持 lora=none
+    proj.shots[0].dub_mode = false;
+    proj.shots[0].mode = "v2v".into();
+    proj.shots[0].remake_enabled = true;
+    proj.shots[0].remake_mode = "edit".into();
+    let c_remake = compile_shot_video_request(
+        &paths,
+        &proj,
+        0,
+        &inv,
+        "int8",
+        None,
+        Some("L:/src.mp4"),
+    )
+    .unwrap();
+    let o_remake: Vec<String> = serde_json::from_value(c_remake.body["options"].clone()).unwrap();
+    assert!(o_remake.iter().any(|o| o == "lora=none"));
+    assert!(!o_remake.iter().any(|o| o.contains("cinematic_style")));
+    assert!(!o_remake.iter().any(|o| o.starts_with("window-frames=")));
+}
+
+#[test]
+fn test_custom_steps_preserved_for_anyflow2_and_missing_mask_canvas_or_latent_errors() {
+    let paths = mock_paths();
+    let mut inv = mock_inventory("minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    let mut proj = build_default_project(Some("CustomAnyflow".into()), Some("blank"), Some("16:9"));
+    proj.shots[0].prompt = "Golden hour ocean waves".into();
+    proj.pipeline.preset = "custom".into();
+    proj.pipeline.use_turbo_lora = true;
+    proj.pipeline.turbo_engine = "anyflow2".into();
+    proj.pipeline.steps = 8;
+    proj.pipeline.sampler = "euler".into();
+
+    let c = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    assert_eq!(c.body["steps"], json!(8));
+
+    // seed == 0 必须保留而非替换成随机种子
+    proj.shots[0].seed = Some(0);
+    let c_seed0 = compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).unwrap();
+    assert_eq!(c_seed0.seed, 0);
+    assert_eq!(c_seed0.body["seed"], json!(0));
+
+    // 开启蒙版但缺少底图时必须返回清晰错误
+    proj.shots[0].mask_rel_path = Some("projects/p/mask.png".into());
+    assert!(compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).is_err());
+
+    // 开启潜空间 3D 放大但权重未安装时必须返回清晰错误
+    proj.shots[0].mask_rel_path = None;
+    proj.pipeline.latent_upscaler = "h3_3d".into();
+    inv.default_latent_upscaler_3d = None;
+    assert!(compile_shot_video_request(&paths, &proj, 0, &inv, "int8", None, None).is_err());
 }

@@ -5,6 +5,59 @@ use super::*;
 use crate::tela::compiler::snap_minimax_frames;
 use crate::tela::doctor::ModelInventory;
 
+#[test]
+fn uploaded_inputs_survive_cleanup_and_reuse() {
+    use crate::paths::AppPaths;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("tela_stage_{}", uuid::Uuid::new_v4()));
+    let paths = AppPaths {
+        portable: true,
+        root_dir: root.clone(),
+        models_dir: root.join("models"),
+        projects_dir: root.join("projects"),
+        outputs_dir: root.join("outputs"),
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+        spill_dir: root.join("spill"),
+        live_preview_dir: root.join("preview"),
+        logs_dir: root.join("logs"),
+        config_path: root.join("data/config.json"),
+        tela_runtime_dir: root.join("runtime"),
+        tela_bin: root.join("runtime/tela"),
+        ffmpeg_bin: root.join("ffmpeg"),
+        ffprobe_bin: root.join("ffprobe"),
+    };
+    fs::create_dir_all(paths.uploads_dir()).unwrap();
+    let mut stage = store::staged_inputs(&paths);
+    for name in ["首帧.png", "尾帧.jpg", "参考.mp4", "声音.wav"] {
+        let upload = paths.uploads_dir().join(name);
+        fs::write(&upload, name.as_bytes()).unwrap();
+        let source = upload.to_str().unwrap();
+        let (rel, file) = stage(source).unwrap();
+        assert!(rel.starts_with("outputs/quick/inputs/in_"));
+        assert_eq!(file, root.join(&rel));
+        assert!(!upload.exists());
+        assert_eq!(fs::read(&file).unwrap(), name.as_bytes());
+        assert_eq!(stage(source).unwrap().1, file);
+        assert_eq!(stage(&rel).unwrap().1, file);
+    }
+    let local = root.join("local.png");
+    fs::write(&local, "首帧.png").unwrap();
+    let (_, copy) = stage(local.to_str().unwrap()).unwrap();
+    assert!(local.is_file() && copy.is_file());
+    assert_eq!(fs::read_dir(root.join("outputs/quick/inputs")).unwrap().count(), 4);
+    let relative = "data/uploads/ref.png";
+    fs::write(root.join(relative), "relative").unwrap();
+    let (_, staged) = stage(relative).unwrap();
+    assert!(!root.join(relative).exists());
+    assert_eq!(fs::read(&staged).unwrap(), b"relative");
+    fs::remove_file(staged).unwrap();
+    assert!(stage(relative).is_err());
+    assert!(stage("data/uploads/missing.png").is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn mock_inv() -> ModelInventory {
     ModelInventory {
         diffusion_models: vec![
@@ -306,4 +359,167 @@ fn test_build_upscaler_spec_respects_tela_engine_whitelists() {
     );
     assert_eq!(spec_s_vid, "seedvr2:x1.5:color-fix=lab:batch=9:overlap=1");
     assert_eq!(label_s_vid, "1.5x");
+
+    // seed == 0 必须保留而非被过滤
+    let (spec_seed0, _) = build_upscaler_spec(
+        "relayvsr",
+        true,
+        &QuickUpscaleOptions {
+            seed: Some(0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(spec_seed0, "relayvsr:seed=0");
+
+    let (spec_s2_seed0, _) = build_upscaler_spec(
+        "seedvr2",
+        true,
+        &QuickUpscaleOptions {
+            seed: Some(0),
+            ..Default::default()
+        },
+    );
+    assert_eq!(spec_s2_seed0, "seedvr2:seed=0");
+}
+
+#[test]
+fn test_taomate_lora_mode_uses_branch_on_4bit() {
+    use super::upscale::taomate_lora_mode;
+
+    assert_eq!(
+        taomate_lora_mode("minimax-h3-ref2va-int4.safetensors", "auto"),
+        "branch"
+    );
+    assert_eq!(
+        taomate_lora_mode("minimax_h3_ref2va_pruned_int8_convrot.safetensors", "w4a8"),
+        "branch"
+    );
+    assert_eq!(
+        taomate_lora_mode("minimax-h3-ref2va-nvfp4.safetensors", "nvfp4"),
+        "branch"
+    );
+    assert_eq!(
+        taomate_lora_mode("minimax_h3_ref2va_pruned_int8_convrot.safetensors", "int8"),
+        "fold"
+    );
+}
+
+#[test]
+fn test_quick_stage_upload_order_shared_source_delete_and_promote() {
+    use super::store::{push_history_item, stage_quick_input_for_job};
+    use crate::paths::AppPaths;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tela_quick_test_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let paths = AppPaths {
+        portable: true,
+        root_dir: tmp.clone(),
+        models_dir: tmp.join("models"),
+        projects_dir: tmp.join("projects"),
+        outputs_dir: tmp.join("outputs"),
+        data_dir: tmp.join("data"),
+        cache_dir: tmp.join("cache"),
+        spill_dir: tmp.join("spill"),
+        live_preview_dir: tmp.join("live"),
+        logs_dir: tmp.join("logs"),
+        config_path: tmp.join("config.json"),
+        tela_runtime_dir: tmp.join("runtime"),
+        tela_bin: tmp.join("tela"),
+        ffmpeg_bin: tmp.join("ffmpeg"),
+        ffprobe_bin: tmp.join("ffprobe"),
+    };
+    paths.ensure_dirs().unwrap();
+    let uploads = paths.uploads_dir();
+    std::fs::create_dir_all(&uploads).unwrap();
+
+    // 1. 相对路径 data/uploads/... 绝不短路返回，且 stage_quick_input_for_job 允许同一上传图作为首尾帧复用
+    let up_file = uploads.join("abc_loop.png");
+    std::fs::write(&up_file, b"fake-png-bytes").unwrap();
+    let (rel1, abs1) = stage_quick_input_for_job(&paths, "data/uploads/abc_loop.png").unwrap();
+    let (rel2, abs2) =
+        stage_quick_input_for_job(&paths, up_file.to_string_lossy().as_ref()).unwrap();
+    assert!(rel1.starts_with("outputs/quick/inputs/"));
+    assert_eq!(rel1, rel2);
+    assert!(abs1.is_file());
+    assert!(abs2.is_file());
+    assert!(up_file.is_file(), "job staging must not delete caller upload path prematurely");
+
+    // 显式调用 RPC stage_quick_input 应拷贝并清理临时上传文件
+    let rpc_rel = stage_quick_input(&paths, "data/uploads/abc_loop.png").unwrap();
+    assert_eq!(rpc_rel, rel1);
+    assert!(!up_file.exists());
+    assert!(abs1.is_file());
+
+    // 2. promote_to_project 必须独立拷贝 source_rel_path；删除原快速记录不应破坏工程对比原片或共享源
+    let vid_dir = paths.outputs_dir.join("quick/videos");
+    let src_dir = paths.outputs_dir.join("quick/sources");
+    std::fs::create_dir_all(&vid_dir).unwrap();
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(vid_dir.join("qk_1.mp4"), b"upscaled-1").unwrap();
+    std::fs::write(vid_dir.join("qk_2.mp4"), b"upscaled-2").unwrap();
+    std::fs::write(src_dir.join("src_shared.mp4"), b"orig-src").unwrap();
+
+    push_history_item(
+        &paths,
+        QuickOutputItem {
+            id: "qk_1".into(),
+            kind: "upscale".into(),
+            prompt: "2x 超清".into(),
+            rel_path: "outputs/quick/videos/qk_1.mp4".into(),
+            thumb_rel_path: None,
+            source_rel_path: Some("outputs/quick/sources/src_shared.mp4".into()),
+            width: Some(1280),
+            height: Some(720),
+            duration_sec: Some(5.0),
+            preset: Some("upscale:relayvsr".into()),
+            model: Some("relayvsr".into()),
+            seed: Some(0),
+            wall_ms: Some(1000.0),
+            created_at: 100,
+        },
+    )
+    .unwrap();
+    push_history_item(
+        &paths,
+        QuickOutputItem {
+            id: "qk_2".into(),
+            kind: "upscale".into(),
+            prompt: "4x 超清".into(),
+            rel_path: "outputs/quick/videos/qk_2.mp4".into(),
+            thumb_rel_path: None,
+            source_rel_path: Some("outputs/quick/sources/src_shared.mp4".into()),
+            width: Some(1920),
+            height: Some(1080),
+            duration_sec: Some(5.0),
+            preset: Some("upscale:relayvsr-x4".into()),
+            model: Some("relayvsr-x4".into()),
+            seed: Some(0),
+            wall_ms: Some(2000.0),
+            created_at: 200,
+        },
+    )
+    .unwrap();
+
+    let proj = promote_to_project(&paths, "qk_1").unwrap();
+    let imported_src = proj.shots[0].takes[0]
+        .source_rel_path
+        .as_deref()
+        .expect("promoted take should preserve source_rel_path");
+    assert!(
+        imported_src.starts_with("projects/"),
+        "promoted source must be copied into project, got {imported_src}"
+    );
+    assert!(paths.resolve_safe_rel_path(imported_src).unwrap().is_file());
+
+    // 删除 qk_1 后，qk_2 仍在引用的 src_shared.mp4 必须保留
+    delete_history_item(&paths, "qk_1").unwrap();
+    assert!(src_dir.join("src_shared.mp4").is_file());
+    // 再删除 qk_2 后，无人引用的 src_shared.mp4 应被清理，且已转入工程的副本依然完好
+    delete_history_item(&paths, "qk_2").unwrap();
+    assert!(!src_dir.join("src_shared.mp4").exists());
+    assert!(paths.resolve_safe_rel_path(imported_src).unwrap().is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

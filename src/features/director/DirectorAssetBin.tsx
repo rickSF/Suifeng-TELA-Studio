@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { pending, useQueue } from '@/stores/renderQueue'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconAt,
   IconCamera,
@@ -60,7 +61,8 @@ import {
   getShotActiveRefUsage,
   isProjectRelPathReferenced,
   MAX_SHOT_DURATION_SEC,
-  officialTagForAsset
+  officialTagForAsset,
+  validateCommonPromptEnable
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
@@ -110,37 +112,53 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     return 88
   })
   const [globalPromptResizing, setGlobalPromptResizing] = useState(false)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.()
+      resizeCleanupRef.current = null
+    }
+  }, [])
+
+  const saveGlobalPromptHeight = (h: number) => {
+    try {
+      window.localStorage.setItem('tela-studio:global-prompt-height:v1', String(h))
+    } catch {
+      // ignore
+    }
+  }
 
   const startResizeGlobalPrompt = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     e.preventDefault()
     const startY = e.clientY
     const startH = globalPromptHeight
+    let latestH = startH
     setGlobalPromptResizing(true)
 
     const onMove = (ev: PointerEvent) => {
       // 向上拖动增加底部栏高度，向下拖动减小高度
-      const next = Math.max(60, Math.min(360, Math.round(startH + (startY - ev.clientY))))
-      setGlobalPromptHeight(next)
+      latestH = Math.max(60, Math.min(360, Math.round(startH + (startY - ev.clientY))))
+      setGlobalPromptHeight(latestH)
     }
-    const onUp = () => {
+    const cleanup = () => {
       setGlobalPromptResizing(false)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null
     }
+    const onUp = () => {
+      cleanup()
+      saveGlobalPromptHeight(latestH)
+    }
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
   }
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('tela-studio:global-prompt-height:v1', String(globalPromptHeight))
-    } catch {
-      // ignore
-    }
-  }, [globalPromptHeight])
 
   const [historyItems, setHistoryItems] = useState<HistoryAssetItem[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
@@ -149,6 +167,15 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   const [refmodName, setRefmodName] = useState('')
   const [selectedRefPaths, setSelectedRefPaths] = useState<string[]>([])
   const [thumbPickerRefmod, setThumbPickerRefmod] = useState<string | null>(null)
+
+  // 当剧组图片被删除时自动同步清理角色卡已选路径，防止提交已删除的悬空路径
+  useEffect(() => {
+    const valid = new Set((project?.shared.images || []).map((img) => img.relPath))
+    setSelectedRefPaths((prev) => {
+      const next = prev.filter((p) => valid.has(p))
+      return next.length === prev.length ? prev : next
+    })
+  }, [project?.shared.images])
 
   const activeShot = useMemo(
     () => project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null,
@@ -223,22 +250,18 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           : []
 
   const handleImportAssets = async (kind: DirectorAssetKind) => {
+    const targetProjectId = project.id
     const files = await telaApi.pickMediaFiles(kind, true)
     if (!files.length) return
     setImporting(true)
     try {
       const added: DirectorAsset[] = []
-      const existing =
-        kind === 'image'
-          ? project.shared.images
-          : kind === 'video'
-            ? project.shared.videos
-            : project.shared.audios
-      const tempList = [...existing]
 
       for (const filePath of files) {
-        const res = await telaApi.importProjectMedia(project.id, filePath, kind)
-        const nextSlot = getNextSlotIndexForProject(project, kind, tempList)
+        const res = await telaApi.importProjectMedia(targetProjectId, filePath, kind)
+        const latestProj = useStudioStore.getState().activeProject
+        if (!latestProj || latestProj.id !== targetProjectId) break
+        const nextSlot = getNextSlotIndexForProject(latestProj, kind, added)
         const rawName = (res.media.originalName || '').replace(/\.[^.]+$/, '')
         const asset: DirectorAsset = {
           id: createAssetId(),
@@ -249,20 +272,24 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           originalName: res.media.originalName,
           thumbRelPath: res.thumbRelPath
         }
-        tempList.push(asset)
         added.push(asset)
       }
 
-      updateProject((p) => ({
-        ...p,
-        shared: {
-          ...p.shared,
-          images: kind === 'image' ? [...p.shared.images, ...added] : p.shared.images,
-          videos: kind === 'video' ? [...p.shared.videos, ...added] : p.shared.videos,
-          audios: kind === 'audio' ? [...p.shared.audios, ...added] : p.shared.audios
-        }
-      }))
-      pushToast('success', `已导入 ${added.length} 份素材`)
+      if (added.length > 0) {
+        updateProject((p) => {
+          if (p.id !== targetProjectId) return p
+          return {
+            ...p,
+            shared: {
+              ...p.shared,
+              images: kind === 'image' ? [...p.shared.images, ...added] : p.shared.images,
+              videos: kind === 'video' ? [...p.shared.videos, ...added] : p.shared.videos,
+              audios: kind === 'audio' ? [...p.shared.audios, ...added] : p.shared.audios
+            }
+          }
+        })
+        pushToast('success', `已导入 ${added.length} 份素材`)
+      }
     } catch (err) {
       pushToast('error', `导入失败：${String(err)}`)
     } finally {
@@ -275,20 +302,16 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     picked: HistoryAssetItem[]
   ) => {
     if (!picked.length) return
+    const targetProjectId = project.id
     setImporting(true)
     try {
       const added: DirectorAsset[] = []
-      const existing =
-        kind === 'image'
-          ? project.shared.images
-          : kind === 'video'
-            ? project.shared.videos
-            : project.shared.audios
-      const tempList = [...existing]
 
       for (const item of picked) {
-        const res = await telaApi.importProjectMediaFromRel(project.id, item.relPath, kind)
-        const nextSlot = getNextSlotIndexForProject(project, kind, tempList)
+        const res = await telaApi.importProjectMediaFromRel(targetProjectId, item.relPath, kind)
+        const latestProj = useStudioStore.getState().activeProject
+        if (!latestProj || latestProj.id !== targetProjectId) break
+        const nextSlot = getNextSlotIndexForProject(latestProj, kind, added)
         const rawName = (item.filename || res.media.originalName || '').replace(/\.[^.]+$/, '')
         const asset: DirectorAsset = {
           id: createAssetId(),
@@ -301,23 +324,27 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           originalName: res.media.originalName || item.filename,
           thumbRelPath: res.thumbRelPath
         }
-        tempList.push(asset)
         added.push(asset)
       }
 
-      updateProject(
-        (p) => ({
-          ...p,
-          shared: {
-            ...p.shared,
-            images: kind === 'image' ? [...p.shared.images, ...added] : p.shared.images,
-            videos: kind === 'video' ? [...p.shared.videos, ...added] : p.shared.videos,
-            audios: kind === 'audio' ? [...p.shared.audios, ...added] : p.shared.audios
-          }
-        }),
-        true
-      )
-      pushToast('success', `已从历史素材导入 ${added.length} 份素材`)
+      if (added.length > 0) {
+        updateProject(
+          (p) => {
+            if (p.id !== targetProjectId) return p
+            return {
+              ...p,
+              shared: {
+                ...p.shared,
+                images: kind === 'image' ? [...p.shared.images, ...added] : p.shared.images,
+                videos: kind === 'video' ? [...p.shared.videos, ...added] : p.shared.videos,
+                audios: kind === 'audio' ? [...p.shared.audios, ...added] : p.shared.audios
+              }
+            }
+          },
+          true
+        )
+        pushToast('success', `已从历史素材导入 ${added.length} 份素材`)
+      }
     } catch (err) {
       pushToast('error', `从历史导入失败：${String(err)}`)
     } finally {
@@ -326,21 +353,33 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   }
 
   const handleDeleteAsset = async (asset: DirectorAsset) => {
-    const nextProj = {
-      ...project,
-      shared: {
-        ...project.shared,
-        images: asset.kind === 'image' ? project.shared.images.filter((a) => a.id !== asset.id) : project.shared.images,
-        videos: asset.kind === 'video' ? project.shared.videos.filter((a) => a.id !== asset.id) : project.shared.videos,
-        audios: asset.kind === 'audio' ? project.shared.audios.filter((a) => a.id !== asset.id) : project.shared.audios
-      }
+    const targetProjectId = project.id
+    updateProject(
+      (p) => {
+        if (p.id !== targetProjectId) return p
+        return {
+          ...p,
+          shared: {
+            ...p.shared,
+            images: asset.kind === 'image' ? p.shared.images.filter((a) => a.id !== asset.id) : p.shared.images,
+            videos: asset.kind === 'video' ? p.shared.videos.filter((a) => a.id !== asset.id) : p.shared.videos,
+            audios: asset.kind === 'audio' ? p.shared.audios.filter((a) => a.id !== asset.id) : p.shared.audios
+          }
+        }
+      },
+      true
+    )
+    const latest = useStudioStore.getState().activeProject
+    if (latest && latest.id === targetProjectId && !isProjectRelPathReferenced(latest, asset.relPath)) {
+      await telaApi.removeProjectFile(targetProjectId, asset.relPath).catch(() => {})
     }
-    updateProject(() => nextProj, true)
-    if (!isProjectRelPathReferenced(nextProj, asset.relPath)) {
-      await telaApi.removeProjectFile(project.id, asset.relPath).catch(() => {})
-    }
-    if (asset.thumbRelPath && !isProjectRelPathReferenced(nextProj, asset.thumbRelPath)) {
-      await telaApi.removeProjectFile(project.id, asset.thumbRelPath).catch(() => {})
+    if (
+      asset.thumbRelPath &&
+      latest &&
+      latest.id === targetProjectId &&
+      !isProjectRelPathReferenced(latest, asset.thumbRelPath)
+    ) {
+      await telaApi.removeProjectFile(targetProjectId, asset.thumbRelPath).catch(() => {})
     }
   }
 
@@ -391,47 +430,43 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
 
   const handleAddAudioAssetToTimeline = async (asset: DirectorAsset) => {
     if (asset.kind !== 'audio') return
+    const targetProjectId = project.id
     try {
       const info = await telaApi.probeProjectAudio(asset.relPath)
       const dur = Math.max(0.4, Number(info.durationSec) || 5)
-      const existingTracks = project.audioTracks || []
-      let targetTrack = existingTracks.find((t) => !t.locked)
-      let createdTrack = null as ReturnType<typeof createAudioTrack> | null
-      if (!targetTrack) {
-        createdTrack = createAudioTrack('sfx', existingTracks.length + 1)
-        targetTrack = createdTrack
-      }
-      const nextStart = targetTrack.clips.reduce(
-        (maxEnd, c) => Math.max(maxEnd, c.startSec + c.durationSec),
-        0
-      )
-      const clip = {
-        id: createAudioClipId(),
-        relPath: asset.relPath,
-        name: (asset.alias || asset.originalName || '音频').slice(0, 24),
-        startSec: Number(nextStart.toFixed(2)),
-        trimStartSec: 0,
-        durationSec: Number(dur.toFixed(2)),
-        sourceDurationSec: Number(dur.toFixed(2)),
-        volume: 1.0,
-        fadeInSec: 0,
-        fadeOutSec: 0,
-        muted: false,
-        peaks: info.peaks || []
-      }
-      const targetId = targetTrack.id
+      const clipName = (asset.alias || asset.originalName || '音频').slice(0, 24)
       updateProject((p) => {
-        const list = createdTrack
-          ? [...(p.audioTracks || []), createdTrack]
-          : [...(p.audioTracks || [])]
+        if (p.id !== targetProjectId) return p
+        const existingTracks = p.audioTracks || []
+        const unlocked = existingTracks.find((t) => !t.locked)
+        const targetTrack = unlocked || createAudioTrack('sfx', existingTracks.length + 1)
+        const nextStart = targetTrack.clips.reduce(
+          (maxEnd, c) => Math.max(maxEnd, c.startSec + c.durationSec),
+          0
+        )
+        const clip = {
+          id: createAudioClipId(),
+          relPath: asset.relPath,
+          name: clipName,
+          startSec: Number(nextStart.toFixed(2)),
+          trimStartSec: 0,
+          durationSec: Number(dur.toFixed(2)),
+          sourceDurationSec: Number(dur.toFixed(2)),
+          volume: 1.0,
+          fadeInSec: 0,
+          fadeOutSec: 0,
+          muted: false,
+          peaks: info.peaks || []
+        }
+        const list = unlocked ? existingTracks : [...existingTracks, targetTrack]
         return {
           ...p,
           audioTracks: list.map((t) =>
-            t.id === targetId ? { ...t, clips: [...t.clips, clip] } : t
+            t.id === targetTrack.id ? { ...t, clips: [...t.clips, clip] } : t
           )
         }
       }, true)
-      pushToast('success', `已将「${clip.name}」加入时间轴音轨`)
+      pushToast('success', `已将「${clipName}」加入时间轴音轨`)
     } catch (err) {
       pushToast('error', `加入音轨失败：${String(err)}`)
     }
@@ -472,6 +507,11 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       return
     }
     if (!project.shared.commonEnabled) {
+      const enableCheck = validateCommonPromptEnable(project)
+      if (!enableCheck.ok) {
+        pushToast('error', enableCheck.reason || '开启后将超出分镜素材引用上限')
+        return
+      }
       updateProject((p) => ({
         ...p,
         shared: { ...p.shared, commonEnabled: true }
@@ -515,6 +555,15 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
 
   const handleDeleteRefmod = async (name: string) => {
     try {
+      const inUse = useQueue.getState().rows.some(row => {
+        const w = row.work
+        return pending(row) && (w?.kind === 'video' && w.request.refmodId === name ||
+          w?.kind === 'shot' && w.snapshot.shots.some(s => s.refmodId === name))
+      })
+      if (inUse || project.shots.some(s => s.refmodId === name)) {
+        pushToast('error', '当前工程或队列正在使用这张卡，请先解除引用并等任务完成')
+        return
+      }
       await telaApi.deleteRefmod(name)
       await refreshModels()
       pushToast('info', `已删除角色卡「${name}」`)
@@ -524,10 +573,13 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
   }
 
   const handleAddHistoryToShared = async (item: LocalHistoryGalleryItem) => {
+    const targetProjectId = project.id
     try {
       const kind = item.mediaType
-      const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, kind)
-      const nextSlot = getNextSlotIndexForProject(project, kind)
+      const res = await telaApi.importProjectMediaFromRel(targetProjectId, item.raw.relPath, kind)
+      const latestProj = useStudioStore.getState().activeProject
+      if (!latestProj || latestProj.id !== targetProjectId) return
+      const nextSlot = getNextSlotIndexForProject(latestProj, kind)
       const alias =
         item.filename.replace(/\.[^.]+$/, '').slice(0, 14) ||
         (kind === 'image' ? '角色' : kind === 'video' ? '参考视频' : '参考音色')
@@ -541,16 +593,18 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
         thumbRelPath: res.thumbRelPath
       }
       updateProject(
-        (p) => ({
-          ...p,
-          shared: {
-            ...p.shared,
-            commonEnabled: true,
-            images: kind === 'image' ? [...p.shared.images, asset] : p.shared.images,
-            videos: kind === 'video' ? [...p.shared.videos, asset] : p.shared.videos,
-            audios: kind === 'audio' ? [...p.shared.audios, asset] : p.shared.audios
+        (p) => {
+          if (p.id !== targetProjectId) return p
+          return {
+            ...p,
+            shared: {
+              ...p.shared,
+              images: kind === 'image' ? [...p.shared.images, asset] : p.shared.images,
+              videos: kind === 'video' ? [...p.shared.videos, asset] : p.shared.videos,
+              audios: kind === 'audio' ? [...p.shared.audios, asset] : p.shared.audios
+            }
           }
-        }),
+        },
         true
       )
       pushToast('success', `已将「${alias}」加入剧组公共资产池`)
@@ -563,22 +617,50 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
     item: LocalHistoryGalleryItem,
     target: 'startFrame' | 'endFrame' | 'ref'
   ) => {
+    const targetProjectId = project.id
+    const targetShotId = activeShot?.id
+    if (!targetShotId) return
+    const kind = item.mediaType
+    if (target === 'ref') {
+      const latestProj = useStudioStore.getState().activeProject
+      const curShot = latestProj?.shots.find((s) => s.id === targetShotId) || activeShot
+      const quota = getShotActiveRefUsage(latestProj || project, curShot)[kind]
+      if (quota.remaining <= 0) {
+        const label = kind === 'image' ? '图片' : kind === 'video' ? '视频' : '音频'
+        pushToast('error', `全局 + 当前分镜${label}引用已达上限（${quota.count}/${quota.limit}），无法继续添加`)
+        return
+      }
+    }
     try {
-      const kind = item.mediaType
-      const res = await telaApi.importProjectMediaFromRel(project.id, item.raw.relPath, kind)
+      const res = await telaApi.importProjectMediaFromRel(targetProjectId, item.raw.relPath, kind)
       if (target === 'startFrame' || target === 'endFrame') {
         if (kind !== 'image') return
-        updateActiveShot((s) => ({
-          ...s,
-          mode: target === 'endFrame' ? 'fl2v' : s.mode === 't2v' ? 'i2v' : s.mode,
-          [target]: res.media
-        }))
+        updateProject((p) => {
+          if (p.id !== targetProjectId) return p
+          return {
+            ...p,
+            shots: p.shots.map((s) =>
+              s.id === targetShotId
+                ? {
+                    ...s,
+                    mode: target === 'endFrame' ? 'fl2v' : s.mode === 't2v' ? 'i2v' : s.mode,
+                    [target]: res.media
+                  }
+                : s
+            )
+          }
+        })
         pushToast('success', target === 'startFrame' ? '已设为当前分镜首帧' : '已设为当前分镜尾帧')
         return
       }
       const listKey = kind === 'image' ? 'refs' : kind === 'video' ? 'refVideos' : 'refAudios'
-      updateActiveShot((s) => {
-        const nextSlot = getNextSlotIndexForProject(project, kind, s[listKey])
+      updateProject((p) => {
+        if (p.id !== targetProjectId) return p
+        const targetShot = p.shots.find((s) => s.id === targetShotId)
+        if (!targetShot) return p
+        const freshQuota = getShotActiveRefUsage(p, targetShot)[kind]
+        if (freshQuota.remaining <= 0) return p
+        const nextSlot = getNextSlotIndexForProject(p, kind, targetShot[listKey])
         const nextAsset: DirectorAsset = {
           id: createAssetId(),
           kind,
@@ -588,12 +670,18 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
           originalName: res.media.originalName || item.filename,
           thumbRelPath: res.thumbRelPath
         }
-        const isVideoEdit = s.mode === 'v2v' || s.mode === 'rv2v'
         return {
-          ...s,
-          [listKey]: [...s[listKey], nextAsset],
-          mode: isVideoEdit ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v',
-          remakeEnabled: false
+          ...p,
+          shots: p.shots.map((s) => {
+            if (s.id !== targetShotId) return s
+            const isVideoEdit = s.mode === 'v2v' || s.mode === 'rv2v'
+            return {
+              ...s,
+              [listKey]: [...s[listKey], nextAsset],
+              mode: isVideoEdit ? (kind === 'image' ? 'rv2v' : s.mode) : 'r2v',
+              remakeEnabled: false
+            }
+          })
         }
       })
       pushToast('success', '已添加到当前分镜参考素材')
@@ -830,12 +918,12 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                             type="button"
                             onClick={() => setPreviewAsset(asset)}
                             title="预览素材"
-                            className="absolute left-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition hover:bg-blue-600 group-hover:opacity-100 cursor-pointer"
+                            className="absolute left-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/70 text-white opacity-0 transition hover:bg-blue-600 group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                           >
                             <IconEye className="size-4" />
                           </button>
 
-                          <div className="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                          <div className="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
                             <button
                               type="button"
                               disabled={importing}
@@ -859,8 +947,9 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                             <input
                               type="text"
                               value={asset.alias}
+                              placeholder="未命名素材"
                               onChange={(e) => handleRenameAsset(asset, e.target.value)}
-                              className="w-full truncate rounded px-1 py-0.5 text-[13px] font-medium text-foreground bg-transparent outline-none focus:bg-[var(--studio-surface-2)]"
+                              className="w-full truncate rounded px-1 py-0.5 text-[13px] font-medium text-foreground placeholder:text-muted-foreground/60 bg-transparent outline-none focus:bg-[var(--studio-surface-2)]"
                             />
                           </div>
                         </div>
@@ -937,36 +1026,46 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
                 onChange={(e) => setRefmodName(e.target.value)}
                 placeholder="英文名称，如 hero_lin"
               />
-              <div className="grid grid-cols-3 gap-2 max-h-36 overflow-y-auto">
-                {project.shared.images.map((img) => {
-                  const checked = selectedRefPaths.includes(img.relPath)
-                  return (
-                    <button
-                      key={img.id}
-                      type="button"
-                      onClick={() =>
-                        setSelectedRefPaths((prev) =>
-                          checked ? prev.filter((p) => p !== img.relPath) : [...prev.slice(0, 3), img.relPath]
-                        )
-                      }
-                      className={cn(
-                        'relative aspect-square overflow-hidden rounded-lg border-2 transition cursor-pointer',
-                        checked ? 'border-[var(--studio-accent)]' : 'border-transparent opacity-70 hover:opacity-100'
-                      )}
-                    >
-                      <StudioImage
-                        src={buildThumbUrl(img.relPath, img.thumbRelPath, 240)}
-                        fallbackSrc={buildMediaUrl(img.relPath)}
-                        compact
-                        loading="lazy"
-                        draggable={false}
-                        alt=""
-                        className="size-full object-cover"
-                      />
-                    </button>
-                  )
-                })}
-              </div>
+              {project.shared.images.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-[var(--studio-border-strong)] px-3 py-4 text-center text-xs text-muted-foreground">
+                  请先在「图片」分类导入 1–4 张角色参考图，再返回此处编译角色卡
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-2 max-h-36 overflow-y-auto">
+                  {project.shared.images.map((img) => {
+                    const checked = selectedRefPaths.includes(img.relPath)
+                    return (
+                      <button
+                        key={img.id}
+                        type="button"
+                        onClick={() => {
+                          if (checked) {
+                            setSelectedRefPaths((prev) => prev.filter((p) => p !== img.relPath))
+                          } else if (selectedRefPaths.length >= 4) {
+                            pushToast('info', '角色卡最多勾选 4 张参考图，请先取消一张再选')
+                          } else {
+                            setSelectedRefPaths((prev) => [...prev, img.relPath])
+                          }
+                        }}
+                        className={cn(
+                          'relative aspect-square overflow-hidden rounded-lg border-2 transition cursor-pointer',
+                          checked ? 'border-[var(--studio-accent)]' : 'border-transparent opacity-70 hover:opacity-100'
+                        )}
+                      >
+                        <StudioImage
+                          src={buildThumbUrl(img.relPath, img.thumbRelPath, 240)}
+                          fallbackSrc={buildMediaUrl(img.relPath)}
+                          compact
+                          loading="lazy"
+                          draggable={false}
+                          alt=""
+                          className="size-full object-cover"
+                        />
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
               <Button
                 size="default"
                 disabled={creatingRefmod || project.shared.images.length === 0}
@@ -1099,7 +1198,10 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
       <div className="relative shrink-0 border-t border-[var(--studio-border)] bg-[var(--studio-surface-2)]/40 flex flex-col">
         <div
           onPointerDown={startResizeGlobalPrompt}
-          onDoubleClick={() => setGlobalPromptHeight(88)}
+          onDoubleClick={() => {
+            setGlobalPromptHeight(88)
+            saveGlobalPromptHeight(88)
+          }}
           title="向上拖动增大全局风格输入框高度（双击重置）"
           className={cn(
             'group flex h-3.5 w-full shrink-0 cursor-ns-resize select-none items-center justify-center transition-colors hover:bg-[var(--studio-surface-3)]/70',
@@ -1121,6 +1223,11 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
             <div className="flex min-w-0 items-center gap-1.5">
               <IconSparkles className="size-4 shrink-0 text-[var(--studio-accent)]" />
               <span className="truncate text-[13px] font-semibold text-foreground">全局风格前缀</span>
+              {!project.shared.commonEnabled && (
+                <span className="shrink-0 rounded bg-[var(--studio-surface)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  已关闭
+                </span>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               {(refUsage.image.count > 0 || refUsage.video.count > 0 || refUsage.audio.count > 0) && (
@@ -1146,18 +1253,26 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
               )}
               <Switch
                 checked={project.shared.commonEnabled}
-                onCheckedChange={(checked) =>
+                onCheckedChange={(checked) => {
+                  if (checked) {
+                    const check = validateCommonPromptEnable(project)
+                    if (!check.ok) {
+                      pushToast('error', check.reason || '开启后将超出分镜素材引用上限')
+                      return
+                    }
+                  }
                   updateProject((p) => ({
                     ...p,
                     shared: { ...p.shared, commonEnabled: checked }
                   }))
-                }
+                }}
               />
             </div>
           </div>
 
           <div className={cn(!project.shared.commonEnabled && 'opacity-55')}>
             <DirectorMentionEditor
+              key={project.id}
               value={project.shared.commonPrompt}
               onChange={(val) =>
                 updateProject((p) => ({
@@ -1173,11 +1288,12 @@ export const DirectorAssetBin: React.FC<Props> = ({ width, onOpenWorkshop }) => 
               showMentionButton={true}
               placeholder="全片统一画风与光影，输入 @ 引用上方全局资产…"
               emptyMentionsText="上方剧组资产为空，请先导入图片、视频或音频"
-              canInsertMention={(tag, pendingTags) =>
-                checkCanInsertMentionForGlobal(project, activeShot, tag, pendingTags)
+              canInsertMention={(tag, pendingTags, replacedTags) =>
+                checkCanInsertMentionForGlobal(project, activeShot, tag, pendingTags, replacedTags)
               }
               onBlocked={(reason) => pushToast('error', reason)}
               externalInsert={globalInsertTag}
+              onExternalInsertHandled={() => setGlobalInsertTag(null)}
             />
           </div>
         </div>

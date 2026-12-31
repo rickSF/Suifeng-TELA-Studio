@@ -1,8 +1,9 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Copy, Minus, Moon, Square, Sun, X } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/popover'
-import { isTauriRuntime } from '@/shared/lib/telaBridge'
+import { isNativeHost as isTauriRuntime } from '@/shared/lib/compute'
 import type { ThemeMode } from '@/hooks/useTheme'
 
 interface Props {
@@ -16,22 +17,35 @@ export const WindowControls: React.FC<Props> = ({ theme, onToggleTheme }) => {
 
   useEffect(() => {
     if (!isDesktop) return
+    let disposed = false
     let unlisten: (() => void) | undefined
     try {
       const win = getCurrentWindow()
-      void win.isMaximized().then(setMaximized).catch(() => {})
+      void win
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setMaximized(val)
+        })
+        .catch(() => {})
       void win
         .onResized(() => {
-          void win.isMaximized().then(setMaximized).catch(() => {})
+          void win
+            .isMaximized()
+            .then((val) => {
+              if (!disposed) setMaximized(val)
+            })
+            .catch(() => {})
         })
         .then((fn) => {
-          unlisten = fn
+          if (disposed) fn()
+          else unlisten = fn
         })
         .catch(() => {})
     } catch {
       // non-tauri preview fallback
     }
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [isDesktop])

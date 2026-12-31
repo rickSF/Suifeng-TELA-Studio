@@ -1,11 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  IconAlertTriangle,
   IconCheck,
   IconHistory,
   IconLoader2,
   IconMovie,
   IconMusic,
   IconPhoto,
+  IconPlayerPauseFilled,
+  IconPlayerPlayFilled,
   IconRefresh,
   IconSearch,
   IconUpload,
@@ -62,35 +65,81 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
 }) => {
   const [items, setItems] = useState<HistoryAssetItem[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
+  const [limitNotice, setLimitNotice] = useState<string | null>(null)
+  const [playingAudioRel, setPlayingAudioRel] = useState<string | null>(null)
   const [sourceTab, setSourceTab] = useState<'all' | 'uploaded' | 'generated'>(defaultSource)
   const [typeFilter, setTypeFilter] = useState<'all' | DirectorAssetKind>(
     defaultType ?? (allowedTypes.length === 1 ? allowedTypes[0] : 'all')
   )
   const [search, setSearch] = useState('')
   const [selectedRels, setSelectedRels] = useState<string[]>([])
+  const loadSeqRef = useRef(0)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+  const limitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const loadAssets = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
+    setLoadError(null)
     try {
       const list = await telaApi.listHistoryAssets(260)
+      if (seq !== loadSeqRef.current) return
       setItems(list)
-    } catch {
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return
       setItems([])
+      setLoadError(String(err).replace(/^Error:\s*/, '') || '读取历史素材失败')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
-    if (!open) return
+    return () => {
+      audioRef.current?.pause()
+      audioRef.current = null
+      if (limitTimerRef.current) clearTimeout(limitTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) {
+      audioRef.current?.pause()
+      setPlayingAudioRel(null)
+      setLimitNotice(null)
+      return
+    }
     setSelectedRels([])
     setSearch('')
+    setLimitNotice(null)
     setSourceTab(defaultSource)
     setTypeFilter(defaultType ?? (allowedTypes.length === 1 ? allowedTypes[0] : 'all'))
     void loadAssets()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, defaultSource, defaultType, allowedTypes.join(',')])
+
+  const toggleAudioPreview = (relPath: string) => {
+    const url = buildMediaUrl(relPath)
+    if (!url) return
+    if (playingAudioRel === relPath) {
+      audioRef.current?.pause()
+      setPlayingAudioRel(null)
+      return
+    }
+    if (!audioRef.current) {
+      audioRef.current = new Audio()
+      audioRef.current.onended = () => setPlayingAudioRel(null)
+      audioRef.current.onerror = () => setPlayingAudioRel(null)
+    }
+    audioRef.current.pause()
+    audioRef.current.src = url
+    void audioRef.current.play().catch(() => setPlayingAudioRel(null))
+    setPlayingAudioRel(relPath)
+  }
 
   const allowedSet = useMemo(() => new Set(allowedTypes), [allowedTypes])
 
@@ -132,9 +181,16 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
     }
     setSelectedRels((prev) => {
       if (prev.includes(item.relPath)) {
+        setLimitNotice(null)
         return prev.filter((x) => x !== item.relPath)
       }
-      if (prev.length >= maxSelect) return prev
+      if (prev.length >= maxSelect) {
+        setLimitNotice(`最多只能选择 ${maxSelect} 项`)
+        if (limitTimerRef.current) clearTimeout(limitTimerRef.current)
+        limitTimerRef.current = setTimeout(() => setLimitNotice(null), 2200)
+        return prev
+      }
+      setLimitNotice(null)
       return [...prev, item.relPath]
     })
   }
@@ -156,7 +212,7 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <Dialog open={open} onOpenChange={(next) => !next && !confirming && onClose()}>
       <DialogContent className="flex max-h-[84vh] w-[94vw] max-w-4xl flex-col gap-0 overflow-hidden p-0">
         <DialogHeader className="shrink-0 border-b border-[var(--studio-border)] px-5 py-3.5 pr-12">
           <div className="flex items-center justify-between gap-3">
@@ -251,6 +307,16 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
               <IconLoader2 className="size-5 animate-spin text-[var(--studio-accent)]" />
               正在扫描历史素材…
             </div>
+          ) : loadError ? (
+            <div className="flex h-52 flex-col items-center justify-center gap-2.5 rounded-2xl border border-rose-500/30 bg-rose-500/6 px-6 text-center">
+              <IconAlertTriangle className="size-7 text-rose-500" />
+              <div className="text-sm font-medium text-foreground">历史素材加载失败</div>
+              <div className="max-w-md text-xs text-rose-600 dark:text-rose-300">{loadError}</div>
+              <Button size="xs" variant="secondary" onClick={() => void loadAssets()}>
+                <IconRefresh />
+                重新加载
+              </Button>
+            </div>
           ) : filteredItems.length === 0 ? (
             <div className="flex h-52 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--studio-border-strong)] bg-[var(--studio-surface)]/50 text-center text-muted-foreground">
               <IconHistory className="size-7 opacity-60" />
@@ -270,24 +336,59 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
                     ? ''
                     : buildThumbUrl(it.relPath, it.thumbRelPath, 320)
                 const origFallback = it.mediaType === 'image' ? buildMediaUrl(it.relPath) : null
+                const isAtLimit = multiple && !isSelected && selectedRels.length >= maxSelect
+                const isAudPlaying = it.mediaType === 'audio' && playingAudioRel === it.relPath
                 return (
-                  <button
+                  <div
                     key={it.id}
-                    type="button"
-                    disabled={confirming}
-                    onClick={() => void handleSelectItem(it)}
+                    role="button"
+                    tabIndex={confirming ? -1 : 0}
+                    onClick={() => {
+                      if (!confirming) void handleSelectItem(it)
+                    }}
+                    onKeyDown={(e) => {
+                      if (confirming) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        void handleSelectItem(it)
+                      }
+                    }}
                     className={cn(
                       'group relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-[var(--studio-surface)] text-left transition',
                       isSelected
                         ? 'border-[var(--studio-accent)] ring-2 ring-[var(--studio-accent)]/35'
-                        : 'border-[var(--studio-border)] hover:border-[var(--studio-accent)]/70 hover:shadow-sm'
+                        : isAtLimit
+                          ? 'border-[var(--studio-border)] opacity-55 hover:opacity-75'
+                          : 'border-[var(--studio-border)] hover:border-[var(--studio-accent)]/70 hover:shadow-sm'
                     )}
                   >
                     <div className="relative aspect-[4/3] w-full overflow-hidden bg-[var(--studio-surface-2)]">
                       {it.mediaType === 'audio' ? (
                         <div className="flex size-full flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-amber-500/14 via-[var(--studio-surface-2)] to-amber-500/6 text-amber-600 dark:text-amber-300">
-                          <IconMusic className="size-7" />
-                          <span className="text-[11px] font-medium">音频素材</span>
+                          <button
+                            type="button"
+                            title={isAudPlaying ? '暂停试听' : '试听音频'}
+                            onKeyDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              toggleAudioPreview(it.relPath)
+                            }}
+                            className={cn(
+                              'flex size-9 cursor-pointer items-center justify-center rounded-full transition',
+                              isAudPlaying
+                                ? 'bg-amber-500 text-white shadow-sm'
+                                : 'bg-amber-500/20 text-amber-700 hover:bg-amber-500 hover:text-white dark:text-amber-300'
+                            )}
+                          >
+                            {isAudPlaying ? (
+                              <IconPlayerPauseFilled className="size-4" />
+                            ) : (
+                              <IconPlayerPlayFilled className="size-4 translate-x-[0.5px]" />
+                            )}
+                          </button>
+                          <span className="text-[11px] font-medium">
+                            {isAudPlaying ? '试听中…' : '点击试听音频'}
+                          </span>
                         </div>
                       ) : (
                         <StudioImage
@@ -338,7 +439,7 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
                         )}
                       </div>
                     </div>
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -347,13 +448,15 @@ export const HistoryAssetPickerModal: React.FC<HistoryAssetPickerModalProps> = (
 
         {/* 底部确认栏（多选模式或状态提示） */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--studio-border)] bg-[var(--studio-surface)] px-5 py-3 text-xs">
-          <span className="text-muted-foreground">
-            {multiple
-              ? `已选 ${selectedRels.length} / 最多 ${maxSelect} 项`
-              : '点击任意素材卡片即可直接选用'}
+          <span className={cn(limitNotice ? 'font-medium text-amber-600 dark:text-amber-300' : 'text-muted-foreground')}>
+            {limitNotice
+              ? limitNotice
+              : multiple
+                ? `已选 ${selectedRels.length} / 最多 ${maxSelect} 项`
+                : '点击任意素材卡片即可直接选用'}
           </span>
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="ghost" onClick={onClose}>
+            <Button size="sm" variant="ghost" disabled={confirming} onClick={onClose}>
               取消
             </Button>
             {multiple && (

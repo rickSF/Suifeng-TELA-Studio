@@ -8,21 +8,26 @@
 //!
 //! 严格遵守零 base64 持久化原则：仅落盘相对路径引用与结构化元数据到 `data/generation_history.json`。
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::events::AppEventSink;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::paths::AppPaths;
+use crate::paths::{atomic_write_string, AppPaths};
 use crate::project::store::{self, now_ms};
 use crate::quick_lab;
 
 const MAX_HISTORY_RECORDS: usize = 1000;
+
+static HISTORY_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +229,8 @@ pub fn file_size_of_path(path: &Path) -> Option<u64> {
 
 pub fn task_label_for(task_kind: &str) -> &'static str {
     match task_kind {
+        "facefix" => "脸部修复",
+        "inpaint" => "局部重绘",
         "t2v" => "文生视频",
         "i2v" => "图生视频",
         "fl2v" => "首尾帧视频",
@@ -274,31 +281,42 @@ fn remove_shadow_backfills(items: &mut Vec<GenerationRecord>) {
     items.retain(|r| !is_backfill(r) || !key(r).is_some_and(|k| originals.contains(&k)));
 }
 
-fn load_or_seed_records(paths: &AppPaths) -> AppResult<Vec<GenerationRecord>> {
+fn load_or_seed_records_locked(paths: &AppPaths) -> AppResult<Vec<GenerationRecord>> {
     let p = history_file_path(paths);
     if p.is_file() {
         let raw = fs::read_to_string(&p)?;
-        let mut items: Vec<GenerationRecord> = serde_json::from_str(&raw)?;
-        remove_shadow_backfills(&mut items);
-        items.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
-        return Ok(items);
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        match serde_json::from_str::<Vec<GenerationRecord>>(&raw) {
+            Ok(mut items) => {
+                remove_shadow_backfills(&mut items);
+                items.sort_by_key(|r| Reverse(r.submitted_at));
+                return Ok(items);
+            }
+            Err(_) => {
+                // 备份损坏的账本文件，避免后续写入静默覆写并永久丢失用户历史
+                let backup = paths
+                    .data_dir
+                    .join(format!("generation_history.json.corrupt.{}", now_ms()));
+                fs::copy(&p, &backup)?;
+                return Ok(Vec::new());
+            }
+        }
     }
 
     // 首次启动自动从既有快速创作记录、项目分镜 Take 与导出成片回填，避免升级后历史页空白
     let seeded = backfill_legacy_records(paths);
     if !seeded.is_empty() {
-        let _ = save_records(paths, &seeded);
+        let _ = save_records_locked(paths, &seeded);
     }
     Ok(seeded)
 }
 
-fn save_records(paths: &AppPaths, records: &[GenerationRecord]) -> AppResult<()> {
-    fs::create_dir_all(&paths.data_dir)?;
+fn save_records_locked(paths: &AppPaths, records: &[GenerationRecord]) -> AppResult<()> {
     let p = history_file_path(paths);
-    let tmp = paths.data_dir.join("generation_history.json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(records)?)?;
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(records)?;
+    atomic_write_string(&p, &json)
 }
 
 fn backfill_legacy_records(paths: &AppPaths) -> Vec<GenerationRecord> {
@@ -489,7 +507,7 @@ fn backfill_legacy_records(paths: &AppPaths) -> Vec<GenerationRecord> {
         }
     }
 
-    records.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
+    records.sort_by_key(|r| Reverse(r.submitted_at));
     records.truncate(MAX_HISTORY_RECORDS);
     records
 }
@@ -555,15 +573,18 @@ pub fn record_generation(
             });
     }
 
-    let mut items = load_or_seed_records(paths)?;
-    items.retain(|x| x.id != record.id);
-    items.insert(0, record.clone());
-    remove_shadow_backfills(&mut items);
-    items.truncate(MAX_HISTORY_RECORDS);
-    save_records(paths, &items)?;
+    {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = load_or_seed_records_locked(paths)?;
+        items.retain(|x| x.id != record.id);
+        items.insert(0, record.clone());
+        remove_shadow_backfills(&mut items);
+        items.truncate(MAX_HISTORY_RECORDS);
+        save_records_locked(paths, &items)?;
+    }
 
     if let Some(handle) = app {
-        let _ = handle.emit(
+        handle.emit(
             "tela://history-changed",
             json!({
                 "recordId": record.id,
@@ -581,7 +602,10 @@ pub fn list_history(
     query: Option<GenerationHistoryQuery>,
 ) -> AppResult<GenerationHistoryPage> {
     let q = query.unwrap_or_default();
-    let all = load_or_seed_records(paths)?;
+    let all = {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_or_seed_records_locked(paths)?
+    };
 
     let video_count = all.iter().filter(|r| r.media_kind == "video").count();
     let image_count = all.iter().filter(|r| r.media_kind == "image").count();
@@ -658,7 +682,10 @@ pub fn list_history(
 }
 
 pub fn get_record(paths: &AppPaths, record_id: &str) -> AppResult<GenerationRecord> {
-    let all = load_or_seed_records(paths)?;
+    let all = {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_or_seed_records_locked(paths)?
+    };
     all.into_iter()
         .find(|r| r.id == record_id)
         .ok_or_else(|| AppError::msg("未找到对应的生成历史记录"))
@@ -695,19 +722,23 @@ pub fn delete_record(
     record_id: &str,
     delete_file: bool,
 ) -> AppResult<bool> {
-    let mut all = load_or_seed_records(paths)?;
-    let Some(pos) = all.iter().position(|r| r.id == record_id) else {
-        return Ok(false);
+    let removed = {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = load_or_seed_records_locked(paths)?;
+        let Some(pos) = all.iter().position(|r| r.id == record_id) else {
+            return Ok(false);
+        };
+        let r = all.remove(pos);
+        save_records_locked(paths, &all)?;
+        r
     };
-    let removed = all.remove(pos);
 
     if delete_file {
         cleanup_record_output_files(paths, &removed);
     }
 
-    save_records(paths, &all)?;
     if let Some(handle) = app {
-        let _ = handle.emit(
+        handle.emit(
             "tela://history-changed",
             json!({
                 "recordId": record_id,
@@ -734,28 +765,32 @@ pub fn delete_records(
     if id_set.is_empty() {
         return Ok(0);
     }
-    let mut all = load_or_seed_records(paths)?;
-    let mut kept = Vec::with_capacity(all.len());
-    let mut removed_list = Vec::new();
-    for rec in all.drain(..) {
-        if id_set.contains(rec.id.as_str()) {
-            removed_list.push(rec);
-        } else {
-            kept.push(rec);
+    let removed_list = {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = load_or_seed_records_locked(paths)?;
+        let mut kept = Vec::with_capacity(all.len());
+        let mut removed_list = Vec::new();
+        for rec in all.drain(..) {
+            if id_set.contains(rec.id.as_str()) {
+                removed_list.push(rec);
+            } else {
+                kept.push(rec);
+            }
         }
-    }
+        if removed_list.is_empty() {
+            return Ok(0);
+        }
+        save_records_locked(paths, &kept)?;
+        removed_list
+    };
     let removed_count = removed_list.len();
-    if removed_count == 0 {
-        return Ok(0);
-    }
     if delete_file {
         for rec in &removed_list {
             cleanup_record_output_files(paths, rec);
         }
     }
-    save_records(paths, &kept)?;
     if let Some(handle) = app {
-        let _ = handle.emit(
+        handle.emit(
             "tela://history-changed",
             json!({
                 "deletedCount": removed_count,
@@ -768,14 +803,20 @@ pub fn delete_records(
 }
 
 pub fn clear_failed_records(app: Option<&AppEventSink>, paths: &AppPaths) -> AppResult<usize> {
-    let mut all = load_or_seed_records(paths)?;
-    let before = all.len();
-    all.retain(|r| r.status != "failed" && r.status != "cancelled");
-    let removed = before.saturating_sub(all.len());
+    let removed = {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = load_or_seed_records_locked(paths)?;
+        let before = all.len();
+        all.retain(|r| r.status != "failed" && r.status != "cancelled");
+        let removed = before.saturating_sub(all.len());
+        if removed > 0 {
+            save_records_locked(paths, &all)?;
+        }
+        removed
+    };
     if removed > 0 {
-        save_records(paths, &all)?;
         if let Some(handle) = app {
-            let _ = handle.emit(
+            handle.emit(
                 "tela://history-changed",
                 json!({ "clearedFailed": removed, "ts": now_ms() }),
             );
@@ -842,7 +883,7 @@ mod tests {
         other.id = new_record_id();
         other.quick_item_id = Some("qk_other".into());
         other.output_rel_path = Some("outputs/quick/videos/qk_other.mp4".into());
-        save_records(&paths, &[backfill.clone(), other, r]).unwrap();
+        save_records_locked(&paths, &[backfill.clone(), other, r]).unwrap();
         let page = list_history(&paths, None).unwrap();
         assert_eq!((page.total, page.video_count), (2, 2));
         assert_eq!(get_record(&paths, &saved.id).unwrap().sampler.as_deref(), Some("lcm"));
@@ -1015,6 +1056,58 @@ mod tests {
         let remain = list_history(&paths, None).unwrap();
         assert_eq!(remain.total, 1);
         assert_eq!(remain.items[0].id, b2.id);
+
+        let _ = fs::remove_dir_all(&paths.root_dir);
+    }
+
+    #[test]
+    fn test_concurrent_history_writes_and_corrupt_backup() {
+        use std::sync::Arc;
+
+        let paths = Arc::new(temp_paths("concurrent"));
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let p = paths.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5 {
+                    let rec = GenerationRecord::new(
+                        "quick_lab",
+                        "video",
+                        "t2v",
+                        "succeeded",
+                        (t * 100 + i) as i64,
+                        200,
+                        format!("thread {t} item {i}"),
+                    );
+                    record_generation(None, &p, rec).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let page = list_history(&paths, None).unwrap();
+        assert_eq!(page.total, 40, "all concurrent history writes must be preserved");
+
+        // 模拟损坏 JSON，确认备份保留而非静默覆写丢失
+        fs::write(history_file_path(&paths), "{corrupt json").unwrap();
+        let rec_after = record_generation(
+            None,
+            &paths,
+            GenerationRecord::new("quick_lab", "image", "t2i", "succeeded", 9999, 100, "after"),
+        )
+        .unwrap();
+        assert_eq!(list_history(&paths, None).unwrap().total, 1);
+        assert_eq!(list_history(&paths, None).unwrap().items[0].id, rec_after.id);
+        let has_corrupt_backup = fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("generation_history.json.corrupt.")
+            });
+        assert!(has_corrupt_backup, "corrupt history file must be backed up");
 
         let _ = fs::remove_dir_all(&paths.root_dir);
     }

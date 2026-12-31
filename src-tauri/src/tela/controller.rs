@@ -17,13 +17,13 @@ use crate::events::AppEventSink;
 pub struct RenderRunGuard {
     _permit: OwnedMutexGuard<()>,
     busy: Arc<AtomicBool>,
-    current_label: Arc<Mutex<Option<String>>>,
+    current_label: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Drop for RenderRunGuard {
     fn drop(&mut self) {
         self.busy.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.current_label.try_lock() {
+        if let Ok(mut guard) = self.current_label.lock() {
             *guard = None;
         }
     }
@@ -34,7 +34,7 @@ pub struct RenderController {
     cancelled: AtomicBool,
     active_job_id: Mutex<Option<String>>,
     busy: Arc<AtomicBool>,
-    current_label: Arc<Mutex<Option<String>>>,
+    current_label: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl RenderController {
@@ -44,7 +44,7 @@ impl RenderController {
             cancelled: AtomicBool::new(false),
             active_job_id: Mutex::new(None),
             busy: Arc::new(AtomicBool::new(false)),
-            current_label: Arc::new(Mutex::new(None)),
+            current_label: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -55,7 +55,9 @@ impl RenderController {
         self.cancelled.store(false, Ordering::SeqCst);
         *self.active_job_id.lock().await = None;
         self.busy.store(true, Ordering::SeqCst);
-        *self.current_label.lock().await = Some(label.into());
+        if let Ok(mut guard) = self.current_label.lock() {
+            *guard = Some(label.into());
+        }
         RenderRunGuard {
             _permit: permit,
             busy: self.busy.clone(),
@@ -75,7 +77,7 @@ impl RenderController {
     }
 
     pub async fn current_label(&self) -> Option<String> {
-        self.current_label.lock().await.clone()
+        self.current_label.lock().ok().and_then(|g| g.clone())
     }
 
     pub async fn set_active_job(&self, job_id: Option<String>) {
@@ -166,7 +168,7 @@ impl<'a> ProgressReporter<'a> {
         error: Option<String>,
     ) {
         if let Some(sink) = self.app {
-            let _ = sink.emit(
+            sink.emit(
                 "tela://job-progress",
                 JobProgressEvent {
                     job_id: self.job_id.clone(),

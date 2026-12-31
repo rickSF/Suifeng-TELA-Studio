@@ -119,9 +119,11 @@ async fn write_scenes(
     let (port, _) = kit::local_llm(state, !images.is_empty()).await?;
     let mut source = h3::Sources::default();
     for (i, img) in images.iter().enumerate() {
-        source
-            .add_picture(state, port, i + 1, &img.path, img.role)
-            .await?;
+        if let Some(role) = img.role {
+            source.add_picture(state, port, i + 1, &img.path, Some(role)).await?;
+        } else {
+            source.add_mv_subject(state, port, i + 1, &img.path).await?;
+        }
     }
     let rules = h3::rules(&state.paths.root_dir, !images.is_empty());
     let count = cuts.len() - 1;
@@ -254,39 +256,6 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
     project.sync_to_audio = true;
     project.canvas.audio_mode = "mute".into();
     project.video_track_muted = true;
-    let (rel, name) = store::import_file_into_project(paths, &project.id, &src, "assets")?;
-    let track = &mut project.audio_tracks[0];
-    track.name = "MV 原始音轨".into();
-    track.role = "bgm".into();
-    track.clips.push(DirectorAudioClip {
-        id: format!("aclp_{}", Uuid::new_v4().simple()),
-        rel_path: rel,
-        name,
-        start_sec: 0.,
-        trim_start_sec: 0.,
-        duration_sec: seconds,
-        source_duration_sec: seconds,
-        volume: 1.,
-        fade_in_sec: 0.,
-        fade_out_sec: 0.,
-        muted: false,
-        peaks: levels
-            .chunks(levels.len().div_ceil(480))
-            .map(|c| c.iter().copied().fold(0.0, f32::max))
-            .collect(),
-    });
-    for (slot_index, img) in images.iter().enumerate() {
-        let (rel, name) = store::import_file_into_project(paths, &project.id, &img.path, "assets")?;
-        project.shared.images.push(DirectorAsset {
-            id: format!("asset_{}", Uuid::new_v4().simple()),
-            kind: "image".into(),
-            slot_index,
-            alias: img.alias.into(),
-            rel_path: rel,
-            original_name: Some(name),
-            thumb_rel_path: None,
-        });
-    }
     let mode = if images.is_empty() { "t2v" } else { "r2v" };
     project.shots = scenes
         .into_iter()
@@ -299,7 +268,42 @@ pub async fn create_mv_project(state: &AppState, request: MvRequest) -> AppResul
             shot
         })
         .collect();
-    store::save_project(paths, project)
+    store::create_project_with_assets(paths, project, |project, import| {
+        let (rel, name) = import(&src)?;
+        let track = &mut project.audio_tracks[0];
+        track.name = "MV 原始音轨".into();
+        track.role = "bgm".into();
+        track.clips.push(DirectorAudioClip {
+            id: format!("aclp_{}", Uuid::new_v4().simple()),
+            rel_path: rel,
+            name,
+            start_sec: 0.,
+            trim_start_sec: 0.,
+            duration_sec: seconds,
+            source_duration_sec: seconds,
+            volume: 1.,
+            fade_in_sec: 0.,
+            fade_out_sec: 0.,
+            muted: false,
+            peaks: levels
+                .chunks(levels.len().div_ceil(480))
+                .map(|c| c.iter().copied().fold(0.0, f32::max))
+                .collect(),
+        });
+        for (slot_index, img) in images.iter().enumerate() {
+            let (rel, name) = import(&img.path)?;
+            project.shared.images.push(DirectorAsset {
+                id: format!("asset_{}", Uuid::new_v4().simple()),
+                kind: "image".into(),
+                slot_index,
+                alias: img.alias.into(),
+                rel_path: rel,
+                original_name: Some(name),
+                thumb_rel_path: None,
+            });
+        }
+        check_cancel(state)
+    })
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 import React, { useState } from 'react'
 import { CheckCircle2, Cpu, Download, FolderSync, Sparkles } from 'lucide-react'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -13,36 +15,53 @@ export const OnboardingModal: React.FC = () => {
   const doctor = useStudioStore((s) => s.doctor)
   const saveConfig = useStudioStore((s) => s.saveConfig)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
-  const startEngine = useStudioStore((s) => s.startEngine)
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const [folderPickerOpen, setFolderPickerOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
   const open = Boolean(initialized && config && doctor && !config.onboardingCompleted)
   if (!open || !doctor) return null
 
   const vramGb = (doctor.vramTotalMb / 1024).toFixed(1)
 
   const handleFinish = async (goToModels = false) => {
-    await saveConfig({
-      onboardingCompleted: true,
-      vramBudget: doctor.recommendation.vramBudget,
-      quantProfile: doctor.recommendation.quantProfile
-    })
-    if (goToModels) {
-      setHomeSection('models')
-    } else if (doctor.ok) {
-      void startEngine()
+    if (busy) return
+    setBusy(true)
+    try {
+      await saveConfig(
+        {
+          onboardingCompleted: true,
+          vramBudget: doctor.recommendation.vramBudget,
+          quantProfile: doctor.recommendation.quantProfile
+        },
+        { skipEngineRestart: goToModels }
+      )
+      if (goToModels) {
+        setHomeSection('models')
+      }
+    } catch (err) {
+      pushToast('error', `保存初始化配置失败：${String(err).replace(/^Error:\s*/, '')}`)
+    } finally {
+      setBusy(false)
     }
   }
 
   const applyLinkedDir = async (dir: string) => {
-    await saveConfig({
-      comfyuiModelsDir: dir,
-      onboardingCompleted: true,
-      vramBudget: doctor.recommendation.vramBudget,
-      quantProfile: doctor.recommendation.quantProfile
-    })
-    pushToast('success', '已关联外部模型目录')
+    if (busy) return
+    setBusy(true)
+    try {
+      await saveConfig({
+        comfyuiModelsDir: dir,
+        onboardingCompleted: true,
+        vramBudget: doctor.recommendation.vramBudget,
+        quantProfile: doctor.recommendation.quantProfile
+      })
+      pushToast('success', '已关联外部模型目录')
+    } catch (err) {
+      pushToast('error', `关联外部模型目录失败：${String(err).replace(/^Error:\s*/, '')}`)
+    } finally {
+      setBusy(false)
+    }
   }
 
   const handleQuickLink = async () => {
@@ -93,24 +112,25 @@ export const OnboardingModal: React.FC = () => {
           </div>
         </div>
 
+        <ComputeButton invite />
         {doctor.inventory.videoReady ? (
-          <Button size="lg" onClick={() => void handleFinish(false)} className="w-full">
+          <Button size="lg" disabled={busy} onClick={() => void handleFinish(false)} className="w-full">
             <CheckCircle2 />
-            开始创作
+            {busy ? '正在进入…' : '开始创作'}
           </Button>
         ) : (
           <div className="flex flex-col gap-2.5">
             <div className="grid grid-cols-2 gap-2.5">
-              <Button size="lg" onClick={() => void handleFinish(true)}>
+              <Button size="lg" disabled={busy} onClick={() => void handleFinish(true)}>
                 <Download />
                 下载推荐模型
               </Button>
-              <Button variant="secondary" size="lg" onClick={() => void handleQuickLink()}>
+              <Button variant="secondary" size="lg" disabled={busy} onClick={() => void handleQuickLink()}>
                 <FolderSync />
                 关联已有目录
               </Button>
             </div>
-            <Button variant="ghost" size="default" onClick={() => void handleFinish(false)}>
+            <Button variant="ghost" size="default" disabled={busy} onClick={() => void handleFinish(false)}>
               先进入主界面看看
             </Button>
           </div>

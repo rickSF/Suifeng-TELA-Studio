@@ -605,6 +605,8 @@ export interface QuickOutputItem {
 export type QuickVideoRefMode = 'none' | 'keyframes' | 'omni'
 
 export interface QuickVideoRequest {
+  refmodId?: string
+  refmodStrength?: number
   prompt: string
   aspectRatio: string
   durationSec: number

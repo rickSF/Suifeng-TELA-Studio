@@ -19,11 +19,20 @@ use crate::quick_lab::store::{
 use crate::quick_lab::video::{submit_quick_video_job, QuickHistoryCtx};
 use crate::quick_lab::{QuickOutputItem, QuickUpscaleOptions};
 use crate::tela::cli::run_tela_cli_render;
-use crate::tela::compiler::snap_minimax_frames;
+use crate::tela::compiler::{is_4bit_model, snap_minimax_frames};
 use crate::tela::controller::{ProgressReporter, RenderController};
 use crate::tela::doctor::{scan_model_inventory, validate_upscaler_ready};
 use crate::tela::image_exec::format_scale_token;
 use crate::tela::supervisor::TelaSupervisor;
+
+/// TaoMate-RefVSR 在 4-bit 权重（INT4/W4A8/NVFP4）下必须使用 `:branch`，其余权重使用 `:fold`
+pub(super) fn taomate_lora_mode(base_model: &str, quant_profile: &str) -> &'static str {
+    if is_4bit_model(base_model, quant_profile) {
+        "branch"
+    } else {
+        "fold"
+    }
+}
 
 /// 根据 TELA 0.6.1 各超分引擎实测支持的修饰符白名单，构造精确的 `--upscaler` 规格串与展示倍率标签
 pub fn build_upscaler_spec(
@@ -54,7 +63,7 @@ pub fn build_upscaler_spec(
                 parts.push(format!("interval={}", interval.clamp(1, 64)));
             }
         }
-        if let Some(seed) = opts.seed.filter(|&s| s > 0) {
+        if let Some(seed) = opts.seed.filter(|&s| s >= 0) {
             parts.push(format!("seed={seed}"));
         }
         let scale_label = if base_low.contains("x4") { "4x" } else { "2x" }.to_string();
@@ -100,7 +109,7 @@ pub fn build_upscaler_spec(
                 parts.push(format!("overlap={}", ov.min(4)));
             }
         }
-        if let Some(seed) = opts.seed.filter(|&s| s > 0) {
+        if let Some(seed) = opts.seed.filter(|&s| s >= 0) {
             parts.push(format!("seed={seed}"));
         }
         return (parts.join(":"), scale_label);
@@ -154,6 +163,8 @@ pub async fn run_quick_upscale_with_source(
     let is_still_image = is_image_file_path(&src_abs);
     let inv = scan_model_inventory(paths, cfg);
     let up_base = validate_upscaler_ready(&inv, upscaler)?;
+    let effective = crate::tela::supervisor::for_upscaler(cfg, &up_base);
+    let cfg = effective.as_ref();
 
     if up_base == "taomate_refvsr" && is_still_image {
         return Err(AppError::msg(
@@ -172,7 +183,6 @@ pub async fn run_quick_upscale_with_source(
         .unwrap_or(if is_still_image { "png" } else { "mp4" });
     let copied_src = src_dir.join(format!("src_{uid}.{ext}"));
     fs::copy(&src_abs, &copied_src)?;
-    paths.cleanup_uploaded_temp_file(&src_abs);
     let src_rel = paths.to_rel_path(&copied_src);
 
     let file_label = src_abs
@@ -326,19 +336,22 @@ pub async fn run_quick_upscale_with_source(
 
     // 分支 B：TaoMate-RefVSR 提示词引导潜空间 2x 视频超分
     if up_base == "taomate_refvsr" {
-        let base_model = inv
+        let Some(base_model) = inv
             .default_ref2va
             .clone()
             .or_else(|| inv.default_fl2va.clone())
-            .ok_or_else(|| AppError::msg("TaoMate-RefVSR 需要已安装 MiniMax-H3 视频主模型"))?;
-        let adapter = inv
-            .default_taomate_adapter
-            .clone()
-            .ok_or_else(|| AppError::msg("未找到 taomate_refvsr_adapter LoRA 权重"))?;
-        let upsampler_file = inv
-            .default_taomate_upsampler
-            .clone()
-            .ok_or_else(|| AppError::msg("未找到 taomate_refvsr_upsampler 权重"))?;
+        else {
+            let _ = fs::remove_file(&copied_src);
+            return Err(AppError::msg("TaoMate-RefVSR 需要已安装 MiniMax-H3 视频主模型"));
+        };
+        let Some(adapter) = inv.default_taomate_adapter.clone() else {
+            let _ = fs::remove_file(&copied_src);
+            return Err(AppError::msg("未找到 taomate_refvsr_adapter LoRA 权重"));
+        };
+        let Some(upsampler_file) = inv.default_taomate_upsampler.clone() else {
+            let _ = fs::remove_file(&copied_src);
+            return Err(AppError::msg("未找到 taomate_refvsr_upsampler 权重"));
+        };
         let probed = ffmpeg::probe_video(paths, &copied_src).await.ok();
         let (src_w, src_h, src_dur) = probed
             .map(|p| (p.width, p.height, p.duration_sec))
@@ -357,8 +370,9 @@ pub async fn run_quick_upscale_with_source(
             user_prompt.unwrap_or("high detail, sharp textures, crisp cinematic footage");
         let seed = options
             .seed
-            .filter(|&s| s > 0)
+            .filter(|&s| s >= 0)
             .unwrap_or_else(|| (rand::random::<u32>() as i64 % 2_000_000_000) + 1);
+        let lora_mode = taomate_lora_mode(&base_model, &cfg.quant_profile);
 
         let body = json!({
             "model": base_model,
@@ -375,7 +389,7 @@ pub async fn run_quick_upscale_with_source(
             "audio": "generate",
             "options": [
                 format!("canvas={}", copied_src.to_string_lossy()),
-                format!("lora={adapter}:1.00:fold"),
+                format!("lora={adapter}:1.00:{lora_mode}"),
                 format!("latent-upscaler={upsampler_file}:denoise={eff_denoise:.2}:steps={eff_steps}")
             ]
         });
@@ -442,7 +456,7 @@ pub async fn run_quick_upscale_with_source(
         &format!("{scale_label} 超清 · {file_label}"),
         &body,
         src_rel,
-        options.seed.filter(|&s| s > 0),
+        options.seed.filter(|&s| s >= 0),
         Some(format!("upscale:{up_spec}")),
         Some(up_base),
         &format!("{scale_label} 超清增强"),

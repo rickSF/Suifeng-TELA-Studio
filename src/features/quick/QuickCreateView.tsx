@@ -1,6 +1,10 @@
+import { queueFiles } from '@/shared/lib/queueFiles'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
+import { useQueue, current, countQueue, enqueue } from '@/stores/renderQueue'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
+  IconAlertTriangle,
   IconArrowUpRight,
   IconBolt,
   IconChevronDown,
@@ -15,7 +19,7 @@ import {
   IconLoader2,
   IconMovie,
   IconPhoto,
-  IconPlayerStop,
+  IconListDetails,
   IconPlus,
   IconSparkles,
   IconTrash,
@@ -28,8 +32,16 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input, Textarea } from '@/components/ui/input'
-import { Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Slider, Tabs, TabsList, TabsTrigger } from '@/components/ui/controls'
 import { Progress, Switch } from '@/components/ui/primitives'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -65,7 +77,7 @@ import {
   telaApi,
   uploadBrowserFiles
 } from '@/shared/lib/telaBridge'
-import { parseStudioRoute, syncStudioUrl } from '@/shared/lib/studioRouter'
+import { parseStudioRoute, subscribeStudioRoute, syncStudioUrl } from '@/shared/lib/studioRouter'
 import {
   readLocalJson,
   sanitizePersistedPath,
@@ -78,7 +90,7 @@ import {
   MAX_SHOT_DURATION_SEC,
   officialTagForAsset,
   QUALITY_PRESETS,
-  snapMinimaxFrames
+  framesToSeconds, snapMinimaxFrames
 } from '@/shared/lib/directorHelpers'
 import { useStudioStore } from '@/stores/useStudioStore'
 import type {
@@ -95,6 +107,16 @@ import { cn } from '@/lib/utils'
 type QuickMode = 'video' | 'image' | 'upscale'
 
 const QUICK_ITEM_MIME = 'application/x-tela-quick-item'
+const cardStrength = (n: unknown) =>
+  typeof n === 'number' && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 1
+
+export function quickCardIssue(card: string, mode: QuickVideoRefMode, names: string[]): string | null {
+  if (!card) return null
+  if (mode === 'keyframes') return '角色卡不能和首尾帧一起使用。请选择「文生视频」或「全能参考」，也可以移除角色卡。'
+  if (!names.includes(card)) return '当前算力端找不到该角色卡。请刷新列表，或重新选择、移除后再提交。'
+  return null
+}
+
 const QUICK_DRAFT_STORAGE_KEY = 'tela-studio:quick-draft:v1'
 
 interface QuickDraftStorage {
@@ -111,6 +133,8 @@ interface QuickDraftStorage {
   vidSeed?: string
   vidAudio?: 'generate' | 'mute'
   vidRefMode?: QuickVideoRefMode
+  vidRefmodId?: string
+  vidRefmodStrength?: number
   firstFramePath?: string | null
   lastFramePath?: string | null
   refPaths?: string[]
@@ -150,6 +174,33 @@ interface QuickDraftStorage {
 
 function isImagePath(p?: string | null): boolean {
   return Boolean(p && /\.(png|jpe?g|webp|bmp)$/i.test(p.trim()))
+}
+
+function classifyMediaPath(p: string): DirectorAssetKind | null {
+  const ext = p.split('.').pop()?.toLowerCase() || ''
+  if (['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) return 'image'
+  if (['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) return 'video'
+  if (['wav', 'mp3', 'flac', 'aac', 'm4a', 'ogg'].includes(ext)) return 'audio'
+  return null
+}
+
+/** 删除第 removedNumber（1-based）个同模态全能参考素材时，同步重排提示词里的 <Picture N>/<Video N>/<Audio N> 编号，避免错绑 */
+function reindexPromptMentionsOnRemove(
+  prompt: string,
+  kind: DirectorAssetKind,
+  removedNumber: number
+): string {
+  if (!prompt) return prompt
+  const targetPrefix = kind === 'image' ? 'Picture' : kind === 'video' ? 'Video' : 'Audio'
+  const updated = prompt.replace(/<(Picture|Video|Audio)\s+(\d+)\s*>/gi, (full, rawKind: string, rawNum: string) => {
+    if (rawKind.toLowerCase() !== targetPrefix.toLowerCase()) return full
+    const num = Number(rawNum)
+    if (!Number.isInteger(num)) return full
+    if (num === removedNumber) return ''
+    if (num > removedNumber) return `<${targetPrefix} ${num - 1}>`
+    return full
+  })
+  return updated.replace(/ {2,}/g, ' ').replace(/^\s+/, '')
 }
 
 function parseOptionalSeed(raw: string): number | null {
@@ -208,15 +259,16 @@ const AspectRatioFrameIcon: React.FC<{ iconW: number; iconH: number; active: boo
   </span>
 )
 
-export const QuickCreateView: React.FC = () => {
+export const QuickCreateView: React.FC<{ professional?: QuickMode }> = ({ professional }) => {
+  const draftKey = professional ? 'tela-studio:professional:' + professional + ':v1' : QUICK_DRAFT_STORAGE_KEY
   const doctor = useStudioStore((s) => s.doctor)
+  const cards = useStudioStore((s) => s.refmodInfos)
+  const refreshModels = useStudioStore((s) => s.refreshModels)
   const liveJobs = useStudioStore((s) => s.liveJobs)
+  const clearJobError = useStudioStore((s) => s.clearJobError)
   const historyRevision = useStudioStore((s) => s.historyRevision)
   const setHomeSection = useStudioStore((s) => s.setHomeSection)
   const promoteQuickItemToProject = useStudioStore((s) => s.promoteQuickItemToProject)
-  const cancelRender = useStudioStore((s) => s.cancelRender)
-  const clearJobError = useStudioStore((s) => s.clearJobError)
-  const refreshEngineStatus = useStudioStore((s) => s.refreshEngineStatus)
   const quickPrefill = useStudioStore((s) => s.quickPrefill)
   const clearQuickPrefill = useStudioStore((s) => s.clearQuickPrefill)
   const pushToast = useStudioStore((s) => s.pushToast)
@@ -240,11 +292,11 @@ export const QuickCreateView: React.FC = () => {
   const hasExtraTurboEngines = hasAnyflow2 || hasPih34step || hasPih32step || hasFasth3
 
   const savedDraft = useMemo(
-    () => readLocalJson<QuickDraftStorage>(QUICK_DRAFT_STORAGE_KEY, {}),
+    () => readLocalJson<QuickDraftStorage>(draftKey, {}),
     []
   )
   const initialUrlRoute = useMemo(() => parseStudioRoute(), [])
-  const initialTab: QuickMode =
+  const initialTab: QuickMode = professional ?? (
     initialUrlRoute.viewMode === 'home' &&
     initialUrlRoute.homeSection === 'quick' &&
     initialUrlRoute.quickTab
@@ -253,7 +305,7 @@ export const QuickCreateView: React.FC = () => {
         ? savedDraft.tab
         : doctor && !doctor.inventory.videoReady && (hasH3Image || hasIdeogram)
           ? 'image'
-          : 'video'
+          : 'video')
   const initialUpMode: 'image' | 'video' =
     initialUrlRoute.viewMode === 'home' &&
     initialUrlRoute.homeSection === 'quick' &&
@@ -278,7 +330,24 @@ export const QuickCreateView: React.FC = () => {
     title: string
   } | null>(null)
   const [compareOn, setCompareOn] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const queued = useQueue(countQueue)
+  const paused = useQueue(s => s.paused)
+  const activeRow = useQueue(current)
+  const [reviewing, setReviewing] = useState(false)
+  useEffect(() => {
+    setReviewing(false)
+  }, [activeRow?.id])
+  useEffect(() => useQueue.subscribe((next, prior) => {
+    if (!next.quick || next.quick === prior.quick) return
+    const { item, kind } = next.quick
+    setHistory(prev => [item, ...prev.filter(x => x.id !== item.id)])
+    if (kind === tab && !reviewing) {
+      setSelectedId(item.id)
+      setCompareOn(Boolean(item.sourceRelPath))
+    }
+  }), [tab, reviewing])
+  const [deleteConfirmItem, setDeleteConfirmItem] = useState<QuickOutputItem | null>(null)
+  const [deletingItem, setDeletingItem] = useState(false)
   const [recentCollapsed, setRecentCollapsed] = useState(Boolean(savedDraft.recentCollapsed))
   const [visibleRecentCount, setVisibleRecentCount] = useState(RECENT_PAGE_SIZE)
   const [recentDragHeight, setRecentDragHeight] = useState<number | null>(null)
@@ -288,8 +357,18 @@ export const QuickCreateView: React.FC = () => {
   const [quickDropHover, setQuickDropHover] = useState(false)
   const draggingQuickItemRef = useRef<QuickOutputItem | null>(null)
   const recentDrawerRef = useRef<HTMLDivElement | null>(null)
+  const recentDrawerDragCleanupRef = useRef<(() => void) | null>(null)
   const quickMentionRef = useRef<MentionPromptEditorHandle | null>(null)
+  const lastTopHistoryIdRef = useRef<string | null>(null)
+  const wasLiveRunningRef = useRef(false)
   const isDesktop = isTauriRuntime()
+
+  useEffect(() => {
+    return () => {
+      recentDrawerDragCleanupRef.current?.()
+      recentDrawerDragCleanupRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     if (!recentStripEl) return
@@ -333,6 +412,7 @@ export const QuickCreateView: React.FC = () => {
     if (e.button !== 0) return
     if ((e.target as HTMLElement).closest('button')) return
     e.preventDefault()
+    recentDrawerDragCleanupRef.current?.()
     const startY = e.clientY
     const startH = recentCollapsed ? RECENT_DRAWER_COLLAPSED_H : RECENT_DRAWER_EXPANDED_H
     let moved = false
@@ -349,11 +429,18 @@ export const QuickCreateView: React.FC = () => {
       setRecentDragHeight(latestH)
     }
 
-    const onUp = (ev: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
       setRecentDragHeight(null)
+      if (recentDrawerDragCleanupRef.current === cleanup) {
+        recentDrawerDragCleanupRef.current = null
+      }
+    }
+
+    const onUp = (ev: PointerEvent) => {
+      cleanup()
       if (!moved) {
         setRecentCollapsed((v) => !v)
         return
@@ -366,6 +453,7 @@ export const QuickCreateView: React.FC = () => {
       }
     }
 
+    recentDrawerDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -402,6 +490,12 @@ export const QuickCreateView: React.FC = () => {
       ? savedDraft.vidRefMode
       : 'none'
   )
+  const [vidRefmodId, setVidRefmodId] = useState(
+    typeof savedDraft.vidRefmodId === 'string' ? savedDraft.vidRefmodId : ''
+  )
+  const [vidRefmodStrength, setVidRefmodStrength] = useState(cardStrength(savedDraft.vidRefmodStrength))
+  const selectedCard = cards.find((card) => card.name === vidRefmodId)
+  const cardIssue = quickCardIssue(vidRefmodId, vidRefMode, cards.map((card) => card.name))
   const [firstFramePath, setFirstFramePath] = useState<string | null>(
     sanitizePersistedPath(savedDraft.firstFramePath)
   )
@@ -570,8 +664,24 @@ export const QuickCreateView: React.FC = () => {
   const isSeedvr2Selected = upscaler === 'seedvr2' || upscaler === 'seedvr2-7b'
   const isRelayvsrSelected = upscaler === 'relayvsr' || upscaler === 'relayvsr-x4'
 
+  // 监听浏览器前进/后退时同步子标签页与超清子模式
+  useEffect(() => {
+    if (professional) return
+    return subscribeStudioRoute((route) => {
+      if (route.viewMode === 'home' && route.homeSection === 'quick') {
+        if (route.quickTab) {
+          setTab((cur) => (cur === route.quickTab ? cur : route.quickTab!))
+        }
+        if (route.upscaleMode) {
+          setUpMediaMode((cur) => (cur === route.upscaleMode ? cur : route.upscaleMode!))
+        }
+      }
+    })
+  }, [])
+
   // 同步当前子标签页至 URL 查询串（/quick?tab=upscale&mode=image），刷新后停留在精确子页
   useEffect(() => {
+    if (professional) return
     syncStudioUrl(
       {
         viewMode: 'home',
@@ -583,9 +693,19 @@ export const QuickCreateView: React.FC = () => {
     )
   }, [tab, upMediaMode])
 
+  // 切去制作角色卡或查看队列时，把尚在防抖窗口内的参数也写入当前工作区。
+  const pendingDraft = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    const flush = () => pendingDraft.current?.()
+    window.addEventListener('pagehide', flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      flush()
+    }
+  }, [])
   // 防抖持久化快速创作草稿与参数（纯文本/标量/路径引用，严格零 base64）
   useEffect(() => {
-    const timer = setTimeout(() => {
+    pendingDraft.current = () => {
       const payload: QuickDraftStorage = {
         tab,
         selectedId,
@@ -600,6 +720,8 @@ export const QuickCreateView: React.FC = () => {
         vidSeed,
         vidAudio,
         vidRefMode,
+        vidRefmodId,
+        vidRefmodStrength,
         firstFramePath,
         lastFramePath,
         refPaths,
@@ -636,8 +758,10 @@ export const QuickCreateView: React.FC = () => {
         upSteps,
         upSeed
       }
-      writeLocalJson(QUICK_DRAFT_STORAGE_KEY, payload)
-    }, 220)
+      writeLocalJson(draftKey, payload)
+      pendingDraft.current = null
+    }
+    const timer = setTimeout(() => pendingDraft.current?.(), 220)
     return () => clearTimeout(timer)
   }, [
     tab,
@@ -653,6 +777,8 @@ export const QuickCreateView: React.FC = () => {
     vidSeed,
     vidAudio,
     vidRefMode,
+    vidRefmodId,
+    vidRefmodStrength,
     firstFramePath,
     lastFramePath,
     refPaths,
@@ -698,8 +824,35 @@ export const QuickCreateView: React.FC = () => {
       setVidTurboEngine('auto')
     } else if (vidRefMode === 'keyframes' && vidTurboEngine === 'fasth3') {
       setVidTurboEngine('auto')
+    } else if (doctor) {
+      const turboReady =
+        vidTurboEngine === 'auto' ||
+        (vidTurboEngine === 'anyflow2' && hasAnyflow2) ||
+        (vidTurboEngine === 'pih3_4step' && hasPih34step) ||
+        (vidTurboEngine === 'pih3_2step' && hasPih32step) ||
+        (vidTurboEngine === 'fasth3' && hasFasth3)
+      if (!turboReady) setVidTurboEngine('auto')
     }
-  }, [vidDuration, vidRefMode, vidTurboEngine])
+  }, [
+    doctor,
+    hasAnyflow2,
+    hasPih34step,
+    hasPih32step,
+    hasFasth3,
+    vidDuration,
+    vidRefMode,
+    vidTurboEngine
+  ])
+
+  useEffect(() => {
+    if (!doctor) return
+    if (
+      (imgModel === 'h3_image' && !hasH3Image) ||
+      (imgModel === 'ideogram' && !hasIdeogram)
+    ) {
+      setImgModel('auto')
+    }
+  }, [doctor, hasH3Image, hasIdeogram, imgModel])
 
   useEffect(() => {
     if (!doctor) return
@@ -718,23 +871,43 @@ export const QuickCreateView: React.FC = () => {
     }
   }, [doctor, hasRelayvsr, hasRelayvsrX4, hasSeedvr23b, hasSeedvr27b, hasTaomateRefvsr, upSourceIsImage, upscaler])
 
-  const loadHistory = async () => {
+  const loadHistory = async (autoSelectNewest = false) => {
     try {
       const items = await telaApi.listQuickOutputs()
+      const prevTopId = lastTopHistoryIdRef.current
+      lastTopHistoryIdRef.current = items[0]?.id ?? null
       setHistory(items)
-      if (!selectedId && items.length > 0) setSelectedId(items[0].id)
+      const focus = useQueue.getState().focus
+      if (focus) {
+        useQueue.setState({ focus: undefined })
+        if (items.some(item => item.id === focus)) {
+          setSelectedId(focus)
+          setReviewing(true)
+        } else pushToast('info', '这项结果已不在快速创作中，请查看生成历史。')
+      } else {
+        setSelectedId((cur) => {
+          if (items.length === 0) return null
+          if (!reviewing && autoSelectNewest && items[0] && items[0].id !== prevTopId) {
+            return items[0].id
+          }
+          if (!cur || !items.some((x) => x.id === cur)) {
+            return items[0].id
+          }
+          return cur
+        })
+      }
     } catch {
       // ignore
     }
   }
 
   useEffect(() => {
-    void loadHistory()
+    void loadHistory(wasLiveRunningRef.current)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [historyRevision])
 
   useEffect(() => {
-    if (!quickPrefill) return
+    if (professional || !quickPrefill) return
     setTab(quickPrefill.tab)
     if (quickPrefill.tab === 'video') {
       if (quickPrefill.prompt !== undefined) setVidPrompt(quickPrefill.prompt)
@@ -753,6 +926,9 @@ export const QuickCreateView: React.FC = () => {
       setVidSeed(quickPrefill.seed ? String(quickPrefill.seed) : '')
       if (quickPrefill.audioMode) setVidAudio(quickPrefill.audioMode)
       if (quickPrefill.refMode) setVidRefMode(quickPrefill.refMode)
+      // Old tasks without a card must not inherit an unrelated card from the draft.
+      setVidRefmodId(quickPrefill.refmodId || '')
+      setVidRefmodStrength(cardStrength(quickPrefill.refmodStrength))
       if (quickPrefill.firstFramePath !== undefined) setFirstFramePath(quickPrefill.firstFramePath)
       if (quickPrefill.lastFramePath !== undefined) setLastFramePath(quickPrefill.lastFramePath)
       if (quickPrefill.refImagePaths !== undefined) setRefPaths(quickPrefill.refImagePaths)
@@ -794,11 +970,72 @@ export const QuickCreateView: React.FC = () => {
       }
       if (quickPrefill.upscaler) setUpscaler(quickPrefill.upscaler)
       if (quickPrefill.upscalePrompt !== undefined) setUpPrompt(quickPrefill.upscalePrompt || '')
-      if (typeof quickPrefill.upscaleDenoise === 'number') setUpDenoise(quickPrefill.upscaleDenoise)
+      if (typeof quickPrefill.upscaleDenoise === 'number') {
+        setUpDenoise(Math.max(0.2, Math.min(0.8, quickPrefill.upscaleDenoise)))
+      }
+      if (
+        typeof quickPrefill.upscaleScale === 'number' &&
+        [1.5, 2, 3, 4].includes(quickPrefill.upscaleScale)
+      ) {
+        setUpScale(quickPrefill.upscaleScale)
+      }
+      if (quickPrefill.upscaleColorFix) setUpColorFix(quickPrefill.upscaleColorFix)
+      if (typeof quickPrefill.upscaleNoise === 'number') {
+        setUpNoise(Math.max(0, Math.min(0.3, quickPrefill.upscaleNoise)))
+      }
+      if (
+        typeof quickPrefill.upscaleTile === 'number' &&
+        [0, 512, 768, 1024].includes(quickPrefill.upscaleTile)
+      ) {
+        setUpTile(quickPrefill.upscaleTile)
+      }
+      if (
+        typeof quickPrefill.upscaleTileOverlap === 'number' &&
+        [32, 64, 96].includes(quickPrefill.upscaleTileOverlap)
+      ) {
+        setUpTileOverlap(quickPrefill.upscaleTileOverlap)
+      }
+      if (
+        typeof quickPrefill.upscaleBatch === 'number' &&
+        [0, 5, 9, 13, 17].includes(quickPrefill.upscaleBatch)
+      ) {
+        setUpBatch(quickPrefill.upscaleBatch)
+      }
+      if (
+        typeof quickPrefill.upscaleOverlap === 'number' &&
+        [0, 1, 2].includes(quickPrefill.upscaleOverlap)
+      ) {
+        setUpOverlap(quickPrefill.upscaleOverlap)
+      }
+      if (typeof quickPrefill.upscaleDetail === 'number') {
+        setUpDetail(Math.max(0, Math.min(1, quickPrefill.upscaleDetail)))
+      }
+      if (
+        typeof quickPrefill.upscaleInterval === 'number' &&
+        [0, 4, 8, 16].includes(quickPrefill.upscaleInterval)
+      ) {
+        setUpInterval(quickPrefill.upscaleInterval)
+      }
+      if (quickPrefill.upscaleSteps === 1 || quickPrefill.upscaleSteps === 2) {
+        setUpSteps(quickPrefill.upscaleSteps)
+      }
+      setUpSeed(quickPrefill.seed ? String(quickPrefill.seed) : '')
     }
     clearQuickPrefill()
     pushToast('info', '已从生成历史载入参数')
   }, [quickPrefill, clearQuickPrefill, pushToast])
+
+  const pickFilesSafely = async (
+    kind: 'image' | 'video' | 'audio' | 'visual',
+    multiple = false
+  ): Promise<string[]> => {
+    try {
+      return await telaApi.pickMediaFiles(kind, multiple)
+    } catch (err) {
+      pushToast('error', `选择或上传文件失败：${String(err).replace(/^Error:\s*/, '')}`)
+      return []
+    }
+  }
 
   const stagePickedMedia = async (rawPath: string): Promise<string> => {
     try {
@@ -832,7 +1069,21 @@ export const QuickCreateView: React.FC = () => {
     (liveJob.status === 'queued' || liveJob.status === 'in_progress' || liveJob.status === 'saving')
       ? liveJob
       : null
-  const isLiveRunning = busy || Boolean(activeLiveJob)
+  const isLiveRunning = !reviewing && activeRow?.kind === tab && Boolean(activeLiveJob)
+  const failedLiveJob = liveJob && liveJob.status === 'failed' ? liveJob : null
+  const draggingQuickIsImage = Boolean(
+    draggingQuickItem && (draggingQuickItem.kind === 'image' || isImagePath(draggingQuickItem.relPath))
+  )
+
+  useEffect(() => {
+    if (isLiveRunning) {
+      wasLiveRunningRef.current = true
+    } else if (wasLiveRunningRef.current) {
+      wasLiveRunningRef.current = false
+      void loadHistory(true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLiveRunning])
 
   type UpscalerChoice = 'relayvsr' | 'relayvsr-x4' | 'seedvr2' | 'seedvr2-7b' | 'taomate_refvsr'
   const upscalerReadyMap: Record<UpscalerChoice, boolean> = {
@@ -883,51 +1134,45 @@ export const QuickCreateView: React.FC = () => {
       setHomeSection('models')
       return
     }
+    if (cardIssue) {
+      pushToast('error', cardIssue)
+      return
+    }
     if (vidRefMode === 'keyframes' && !firstFramePath && !lastFramePath) {
       pushToast('error', '首尾帧模式请至少上传首帧图或尾帧图，或切换为「文生视频」')
       return
     }
-    if (vidRefMode === 'omni' && totalOmniRefs === 0) {
-      pushToast('error', '全能参考模式请至少添加 1 个参考素材（图片、视频或音频），或切换为「文生视频」')
+    if (vidRefMode === 'omni' && totalOmniRefs === 0 && !vidRefmodId) {
+      pushToast('error', '请添加至少一个参考素材、选择一张角色卡，或切换为「文生视频」。')
       return
     }
     clearJobError('quick_lab')
-    setBusy(true)
-    try {
-      const item = await telaApi.quickRunVideo({
-        prompt: vidPrompt.trim(),
-        aspectRatio: vidRatio,
-        durationSec: vidDuration,
-        preset: vidPreset,
-        audioMode: vidAudio,
-        refMode: vidRefMode,
-        firstFramePath: vidRefMode === 'keyframes' ? firstFramePath : null,
-        lastFramePath: vidRefMode === 'keyframes' ? lastFramePath : null,
-        refImagePaths: vidRefMode === 'omni' ? refPaths : [],
-        refVideoPaths: vidRefMode === 'omni' ? refVideoPaths : [],
-        refAudioPaths: vidRefMode === 'omni' ? refAudioPaths : [],
-        turboEngine: vidPreset === 'turbo_draft' ? vidTurboEngine : 'auto',
-        latentUpscale: hasLatentUpscaler3d && vidPreset !== 'master_vsr' ? vidLatentUpscale : false,
-        codecOpsd:
-          hasCodecopsd &&
-          vidRefMode === 'omni' &&
-          refVideoPaths.length > 0 &&
-          vidDuration <= AUTO_WINDOW_THRESHOLD_SEC
-            ? vidCodecOpsd
-            : false,
-        seed: parseOptionalSeed(vidSeed)
-      })
-      setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
-      setSelectedId(item.id)
-      setCompareOn(false)
-      await refreshEngineStatus()
-      pushToast('success', '视频创作完成')
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) pushToast('error', msg)
-    } finally {
-      setBusy(false)
-    }
+    enqueue([{ title: vidPrompt.trim(), detail: vidRatio + ' · ' + vidDuration + ' 秒' +
+      (vidRefmodId ? ' · 角色卡 ' + vidRefmodId + ' × ' + vidRefmodStrength.toFixed(2) : ''),
+      work: { kind: 'video', request: {
+          prompt: vidPrompt.trim(),
+          aspectRatio: vidRatio,
+          durationSec: vidDuration,
+          preset: vidPreset,
+          audioMode: vidAudio,
+          refMode: vidRefMode,
+          ...(vidRefmodId ? { refmodId: vidRefmodId, refmodStrength: vidRefmodStrength } : {}),
+          firstFramePath: vidRefMode === 'keyframes' ? firstFramePath : null,
+          lastFramePath: vidRefMode === 'keyframes' ? lastFramePath : null,
+          refImagePaths: vidRefMode === 'omni' ? refPaths : [],
+          refVideoPaths: vidRefMode === 'omni' ? refVideoPaths : [],
+          refAudioPaths: vidRefMode === 'omni' ? refAudioPaths : [],
+          turboEngine: vidPreset === 'turbo_draft' ? vidTurboEngine : 'auto',
+          latentUpscale: hasLatentUpscaler3d && vidPreset !== 'master_vsr' ? vidLatentUpscale : false,
+          codecOpsd:
+            hasCodecopsd &&
+            vidRefMode === 'omni' &&
+            refVideoPaths.length > 0 &&
+            vidDuration <= AUTO_WINDOW_THRESHOLD_SEC
+              ? vidCodecOpsd
+              : false,
+          seed: parseOptionalSeed(vidSeed)
+      } } }])
   }
 
   const handleRunImage = async () => {
@@ -946,41 +1191,22 @@ export const QuickCreateView: React.FC = () => {
       return
     }
     clearJobError('quick_lab')
-    setBusy(true)
-    try {
-      const item = await telaApi.quickRunImage({
-        mode: imgMode,
-        prompt: imgPrompt.trim(),
-        aspectRatio: imgRatio,
-        megapixels: effectiveImgIsH3Image ? imgMp : Math.min(4.0, imgMp),
-        model: selectedImage ?? doctor?.inventory.defaultRef2va ?? doctor?.inventory.defaultFl2va ?? null,
-        sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
-        refImagePaths: effectiveImgIsIdeogram || imgMode === 'edit' ? imgRefPaths : [],
-        snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null,
-        secondPass: imgSecondPass,
-        secondPassScale: imgSecondPass ? imgSecondPassScale : undefined,
-        secondPassDenoise: imgSecondPass ? imgSecondPassDenoise : undefined,
-        secondPassSteps: imgSecondPass && imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
-        seed: parseOptionalSeed(imgSeed)
-      })
-      setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
-      setSelectedId(item.id)
-      setCompareOn(Boolean(item.sourceRelPath))
-      await refreshEngineStatus()
-      pushToast(
-        'success',
-        imgMode === 'edit'
-          ? '图片编辑完成'
-          : imgSecondPass
-            ? '图片二次采样细化完成'
-            : '图片生成完成'
-      )
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) pushToast('error', msg)
-    } finally {
-      setBusy(false)
-    }
+    enqueue([{ title: imgPrompt.trim(), detail: (imgMode === 'edit' ? '图片编辑' : '图片生成') + ' · ' + imgRatio,
+      work: { kind: 'image', request: {
+          mode: imgMode,
+          prompt: imgPrompt.trim(),
+          aspectRatio: imgRatio,
+          megapixels: effectiveImgIsH3Image ? imgMp : Math.min(4.0, imgMp),
+          model: selectedImage ?? doctor?.inventory.defaultRef2va ?? doctor?.inventory.defaultFl2va ?? null,
+          sourceImagePath: imgMode === 'edit' ? imgSrcPath : null,
+          refImagePaths: effectiveImgIsIdeogram || imgMode === 'edit' ? imgRefPaths : [],
+          snapback: imgMode === 'edit' && effectiveImgIsIdeogram ? imgSnapback : null,
+          secondPass: imgSecondPass,
+          secondPassScale: imgSecondPass ? imgSecondPassScale : undefined,
+          secondPassDenoise: imgSecondPass ? imgSecondPassDenoise : undefined,
+          secondPassSteps: imgSecondPass && imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
+          seed: parseOptionalSeed(imgSeed)
+      } } }])
   }
 
   /** 对当前预览图片执行一键二次采样细化（ComfyUI Hires-Fix 式二轮采样精修，完成后自动开启 A/B 对比） */
@@ -1008,33 +1234,20 @@ export const QuickCreateView: React.FC = () => {
           ? null
           : imgModel
 
-    clearJobError('quick_lab')
-    setBusy(true)
-    try {
-      const item = await telaApi.quickRunImage({
-        mode: 'refine',
-        prompt: targetItem.prompt || imgPrompt.trim(),
-        aspectRatio: imgRatio,
-        megapixels: 1.0,
-        model: inferredModel,
-        sourceImagePath: targetItem.relPath,
-        secondPass: true,
-        secondPassScale: scale,
-        secondPassDenoise: denoise,
-        secondPassSteps: imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
-        seed: parseOptionalSeed(imgSeed)
-      })
-      setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
-      setSelectedId(item.id)
-      setCompareOn(Boolean(item.sourceRelPath))
-      await refreshEngineStatus()
-      pushToast('success', `${scale === 1 ? '原尺寸' : `${scale}x `}二次采样细化完成`)
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) pushToast('error', msg)
-    } finally {
-      setBusy(false)
-    }
+    enqueue([{ title: targetItem.prompt || '图片细化', detail: scale + 'x 二次采样',
+      work: { kind: 'image', request: {
+          mode: 'refine',
+          prompt: targetItem.prompt || imgPrompt.trim(),
+          aspectRatio: imgRatio,
+          megapixels: 1.0,
+          model: inferredModel,
+          sourceImagePath: targetItem.relPath,
+          secondPass: true,
+          secondPassScale: scale,
+          secondPassDenoise: denoise,
+          secondPassSteps: imgSecondPassSteps > 0 ? imgSecondPassSteps : null,
+          seed: parseOptionalSeed(imgSeed)
+      } } }])
   }
 
   const handleRunUpscale = async (
@@ -1049,9 +1262,6 @@ export const QuickCreateView: React.FC = () => {
     }
     const targetIsImage = isImagePath(src)
     let chosen: UpscalerChoice = explicitUpscaler ?? upscaler
-    if (explicitUpscaler) {
-      setUpscaler(explicitUpscaler)
-    }
     if (targetIsImage && chosen === 'taomate_refvsr') {
       if (explicitUpscaler) {
         pushToast('info', 'TaoMate-RefVSR 仅支持视频，图片超清请选择 RelayVSR 或 SeedVR2')
@@ -1089,60 +1299,47 @@ export const QuickCreateView: React.FC = () => {
         }
       }
     }
-    clearJobError('quick_lab')
-    setBusy(true)
-    try {
-      const seedVal = parseOptionalSeed(upSeed)
-      const upscaleOpts: QuickUpscaleOptions = {}
-      if (chosen === 'taomate_refvsr') {
-        upscaleOpts.prompt = upPrompt.trim() || null
-        upscaleOpts.denoise = upDenoise
-        upscaleOpts.steps = upSteps
-        if (seedVal) upscaleOpts.seed = seedVal
-      } else if (chosen === 'seedvr2' || chosen === 'seedvr2-7b') {
-        // 顶部快捷下拉默认用当前面板配置（若用户未切入该引擎也保持合理默认 2x + lab）
-        upscaleOpts.scale = explicitUpscaler && !isSeedvr2Selected ? 2 : upScale
-        upscaleOpts.colorFix = upColorFix
-        if (upNoise > 0.001) upscaleOpts.noise = upNoise
-        if (upTile > 0) {
-          upscaleOpts.tile = upTile
-          upscaleOpts.tileOverlap = upTileOverlap
-        }
-        if (!targetIsImage) {
-          if (upBatch > 0) upscaleOpts.batch = upBatch
-          if (upOverlap > 0) upscaleOpts.overlap = upOverlap
-        }
-        if (seedVal) upscaleOpts.seed = seedVal
-      } else {
-        upscaleOpts.detail = upDetail
-        if (!targetIsImage && upInterval > 0) upscaleOpts.interval = upInterval
-        if (seedVal) upscaleOpts.seed = seedVal
-      }
-
-      const item = await telaApi.quickUpscaleVideo(src, chosen, upscaleOpts)
-      setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)])
-      setSelectedId(item.id)
-      setCompareOn(true)
-      await refreshEngineStatus()
-      const doneScale =
-        chosen === 'taomate_refvsr'
-          ? 'RefVSR 引导超清'
-          : chosen === 'relayvsr-x4'
-            ? '4x 超清放大'
-            : chosen === 'seedvr2' || chosen === 'seedvr2-7b'
-              ? `${upscaleOpts.scale ?? 2}x 超清放大`
-              : '2x 超清放大'
-      pushToast('success', `${doneScale}完成`)
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) pushToast('error', msg)
-    } finally {
-      setBusy(false)
+    if (explicitUpscaler) {
+      setUpscaler(chosen)
     }
+    clearJobError('quick_lab')
+    const seedVal = parseOptionalSeed(upSeed)
+    const upscaleOpts: QuickUpscaleOptions = {}
+    if (chosen === 'taomate_refvsr') {
+      upscaleOpts.prompt = upPrompt.trim() || null
+      upscaleOpts.denoise = upDenoise
+      upscaleOpts.steps = upSteps
+      if (seedVal) upscaleOpts.seed = seedVal
+    } else if (chosen === 'seedvr2' || chosen === 'seedvr2-7b') {
+      // 顶部快捷下拉默认用当前面板配置（若用户未切入该引擎也保持合理默认 2x + lab）
+      upscaleOpts.scale = explicitUpscaler && !isSeedvr2Selected ? 2 : upScale
+      upscaleOpts.colorFix = upColorFix
+      if (upNoise > 0.001) upscaleOpts.noise = upNoise
+      if (upTile > 0) {
+        upscaleOpts.tile = upTile
+        upscaleOpts.tileOverlap = upTileOverlap
+      }
+      if (!targetIsImage) {
+        if (upBatch > 0) upscaleOpts.batch = upBatch
+        if (upOverlap > 0) upscaleOpts.overlap = upOverlap
+      }
+      if (seedVal) upscaleOpts.seed = seedVal
+    } else {
+      upscaleOpts.detail = upDetail
+      if (!targetIsImage && upInterval > 0) upscaleOpts.interval = upInterval
+      if (seedVal) upscaleOpts.seed = seedVal
+    }
+
+    enqueue([{ title: refLabels[src] || src.split(/[\\/]/).pop() || '高清放大', detail: chosen,
+      work: { kind: 'upscale', source: src, engine: chosen, options: upscaleOpts } }])
   }
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async (id: string): Promise<boolean> => {
     try {
+      if (queueFiles.uses(history.find(x => x.id === id)?.relPath)) {
+        pushToast('error', '队列中有任务正在使用这份素材，请等它完成或取消排队后再删除。')
+        return false
+      }
       await telaApi.deleteQuickOutput(id)
       setHistory((prev) => {
         const next = prev.filter((x) => x.id !== id)
@@ -1150,8 +1347,10 @@ export const QuickCreateView: React.FC = () => {
         return next
       })
       pushToast('info', '已删除记录与本地文件')
+      return true
     } catch (err) {
       pushToast('error', String(err))
+      return false
     }
   }
 
@@ -1294,7 +1493,7 @@ export const QuickCreateView: React.FC = () => {
       pushToast('info', `参考${kindLabel}已达模型上限（${limit} 个）`)
       return
     }
-    const files = await telaApi.pickMediaFiles(kind, true)
+    const files = await pickFilesSafely(kind, true)
     if (!files.length) return
     setStagingRefs(true)
     try {
@@ -1329,6 +1528,7 @@ export const QuickCreateView: React.FC = () => {
     if (kind === 'image') setRefPaths((prev) => prev.filter((_, i) => i !== idx))
     else if (kind === 'video') setRefVideoPaths((prev) => prev.filter((_, i) => i !== idx))
     else setRefAudioPaths((prev) => prev.filter((_, i) => i !== idx))
+    setVidPrompt((prev) => reindexPromptMentionsOnRemove(prev, kind, idx + 1))
   }
 
   const handleInsertOmniMention = (tag: string) => {
@@ -1345,16 +1545,41 @@ export const QuickCreateView: React.FC = () => {
     setRefAudioPaths([])
   }
 
+  const findMatchingHistoryRecord = async (
+    item: Pick<QuickOutputItem, 'id' | 'relPath' | 'prompt'>
+  ): Promise<GenerationRecord | null> => {
+    const page = await telaApi.listGenerationHistory({
+      source: 'quick_lab',
+      limit: 200,
+      offset: 0
+    })
+    const direct = page.items.find(
+      (r) => r.quickItemId === item.id || r.outputRelPath === item.relPath
+    )
+    if (direct) return direct
+    if (item.prompt?.trim()) {
+      const searched = await telaApi.listGenerationHistory({
+        source: 'quick_lab',
+        search: item.prompt.trim().slice(0, 64),
+        limit: 100,
+        offset: 0
+      })
+      return (
+        searched.items.find(
+          (r) => r.quickItemId === item.id || r.outputRelPath === item.relPath
+        ) ?? null
+      )
+    }
+    return null
+  }
+
   /** 打开「最近快速创作」条目的完整生成参数详情弹窗（先用当前数据秒开，再异步补全后端账本详细参数） */
   const openQuickItemDetail = async (item: QuickOutputItem) => {
     setSelectedId(item.id)
     const fallback = quickItemToFallbackRecord(item)
     setDetailRecord(fallback)
     try {
-      const page = await telaApi.listGenerationHistory({ limit: 200, offset: 0 })
-      const matched = page.items.find(
-        (r) => r.quickItemId === item.id || r.outputRelPath === item.relPath
-      )
+      const matched = await findMatchingHistoryRecord(item)
       if (matched) {
         setDetailRecord((cur) => (cur?.id === fallback.id ? matched : cur))
       }
@@ -1379,12 +1604,29 @@ export const QuickCreateView: React.FC = () => {
       return
     }
     if (target === 'omni') {
+      const remForPreferred =
+        preferredKind === 'image'
+          ? Math.max(1, QUICK_OMNI_LIMITS.image - refPaths.length)
+          : preferredKind === 'video'
+            ? Math.max(1, QUICK_OMNI_LIMITS.video - refVideoPaths.length)
+            : preferredKind === 'audio'
+              ? Math.max(1, QUICK_OMNI_LIMITS.audio - refAudioPaths.length)
+              : Math.max(
+                  1,
+                  Math.min(
+                    16,
+                    QUICK_OMNI_LIMITS.image -
+                      refPaths.length +
+                      (QUICK_OMNI_LIMITS.video - refVideoPaths.length) +
+                      (QUICK_OMNI_LIMITS.audio - refAudioPaths.length)
+                  )
+                )
       setHistoryPicker({
         target,
         allowedTypes: ['image', 'video', 'audio'],
         defaultType: preferredKind ?? 'all',
         multiple: true,
-        maxSelect: 16,
+        maxSelect: remForPreferred,
         title: '从历史素材选择参考文件'
       })
       return
@@ -1449,21 +1691,39 @@ export const QuickCreateView: React.FC = () => {
       return
     }
     if (target === 'imgRefs') {
-      setImgRefPaths((prev) =>
-        Array.from(new Set([...prev, ...picked.map((x) => x.relPath)])).slice(0, 4)
-      )
-      pushToast('success', `已添加 ${picked.length} 张历史参考图`)
+      const uniqueNew = picked
+        .map((x) => x.relPath)
+        .filter((p) => !imgRefPaths.includes(p))
+      const allowedNew = uniqueNew.slice(0, Math.max(0, 4 - imgRefPaths.length))
+      if (allowedNew.length > 0) {
+        setImgRefPaths((prev) => Array.from(new Set([...prev, ...allowedNew])).slice(0, 4))
+        pushToast('success', `已添加 ${allowedNew.length} 张历史参考图`)
+      } else {
+        pushToast('info', '所选图片已在参考列表中或已达上限（4 张）')
+      }
       return
     }
     if (target === 'upscale') {
       setUpSourcePath(picked[0].relPath)
-      pushToast('success', upMediaMode === 'image' ? '已载入待超清图片' : '已载入待超清视频')
+      pushToast('success', isImagePath(picked[0].relPath) ? '已载入待超清图片' : '已载入待超清视频')
       return
     }
     // omni
-    const imgs = picked.filter((x) => x.mediaType === 'image').map((x) => x.relPath)
-    const vids = picked.filter((x) => x.mediaType === 'video').map((x) => x.relPath)
-    const auds = picked.filter((x) => x.mediaType === 'audio').map((x) => x.relPath)
+    const imgs = picked
+      .filter((x) => x.mediaType === 'image')
+      .map((x) => x.relPath)
+      .filter((p) => !refPaths.includes(p))
+      .slice(0, Math.max(0, QUICK_OMNI_LIMITS.image - refPaths.length))
+    const vids = picked
+      .filter((x) => x.mediaType === 'video')
+      .map((x) => x.relPath)
+      .filter((p) => !refVideoPaths.includes(p))
+      .slice(0, Math.max(0, QUICK_OMNI_LIMITS.video - refVideoPaths.length))
+    const auds = picked
+      .filter((x) => x.mediaType === 'audio')
+      .map((x) => x.relPath)
+      .filter((p) => !refAudioPaths.includes(p))
+      .slice(0, Math.max(0, QUICK_OMNI_LIMITS.audio - refAudioPaths.length))
     if (imgs.length) {
       setRefPaths((prev) => Array.from(new Set([...prev, ...imgs])).slice(0, QUICK_OMNI_LIMITS.image))
     }
@@ -1477,26 +1737,27 @@ export const QuickCreateView: React.FC = () => {
         Array.from(new Set([...prev, ...auds])).slice(0, QUICK_OMNI_LIMITS.audio)
       )
     }
-    pushToast('success', `已从历史素材添加 ${picked.length} 份参考文件`)
+    const addedCount = imgs.length + vids.length + auds.length
+    if (addedCount > 0) {
+      const skipped = picked.length - addedCount
+      pushToast(
+        'success',
+        skipped > 0
+          ? `已添加 ${addedCount} 份参考文件（跳过 ${skipped} 份重复或超限文件）`
+          : `已从历史素材添加 ${addedCount} 份参考文件`
+      )
+    } else {
+      pushToast('info', '所选素材已在参考列表中或已达模态上限')
+    }
   }
 
-  // WebUI 浏览器 HTML5 拖放上传支持（自动按当前模式载入首尾帧 / 全能参考 / 修图原图 / 超清视频）
-  const handleQuickDroppedFiles = async (files: File[]) => {
-    if (files.length === 0) return
+  // 统一处理外部拖入文件路径（WebUI 浏览器上传落盘路径 + Tauri 桌面端本地文件路径）
+  const handleQuickDroppedPaths = async (rawPaths: string[]) => {
+    if (rawPaths.length === 0) return
     setStagingRefs(true)
     try {
-      const uploadedPaths = await uploadBrowserFiles(files)
-      if (uploadedPaths.length === 0) return
-      const classifyExt = (p: string): DirectorAssetKind | null => {
-        const ext = p.split('.').pop()?.toLowerCase() || ''
-        if (['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) return 'image'
-        if (['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) return 'video'
-        if (['wav', 'mp3', 'flac', 'aac', 'm4a', 'ogg'].includes(ext)) return 'audio'
-        return null
-      }
-
       if (tab === 'image') {
-        const firstImg = uploadedPaths.find((p) => classifyExt(p) === 'image')
+        const firstImg = rawPaths.find((p) => classifyMediaPath(p) === 'image')
         if (!firstImg) {
           pushToast('info', '图片创作请拖入图片文件')
           return
@@ -1509,8 +1770,8 @@ export const QuickCreateView: React.FC = () => {
       }
 
       if (tab === 'upscale') {
-        const firstMedia = uploadedPaths.find(
-          (p) => classifyExt(p) === 'video' || classifyExt(p) === 'image'
+        const firstMedia = rawPaths.find(
+          (p) => classifyMediaPath(p) === 'video' || classifyMediaPath(p) === 'image'
         )
         if (!firstMedia) {
           pushToast('info', '超清放大请拖入视频（MP4/MOV）或图片（PNG/JPG/WebP）文件')
@@ -1523,9 +1784,9 @@ export const QuickCreateView: React.FC = () => {
       }
 
       // 视频页
-      const imgUploads = uploadedPaths.filter((p) => classifyExt(p) === 'image')
-      const vidUploads = uploadedPaths.filter((p) => classifyExt(p) === 'video')
-      const audUploads = uploadedPaths.filter((p) => classifyExt(p) === 'audio')
+      const imgUploads = rawPaths.filter((p) => classifyMediaPath(p) === 'image')
+      const vidUploads = rawPaths.filter((p) => classifyMediaPath(p) === 'video')
+      const audUploads = rawPaths.filter((p) => classifyMediaPath(p) === 'audio')
       if (imgUploads.length + vidUploads.length + audUploads.length === 0) {
         pushToast('info', '仅支持拖入图片、视频或音频文件')
         return
@@ -1557,6 +1818,9 @@ export const QuickCreateView: React.FC = () => {
           return
         }
         setVidRefMode('omni')
+      } else if (vidRefMode === 'keyframes') {
+        // 拖入视频/音频或超过 2 张图片时自动切入全能参考，避免静默添加到隐藏列表
+        setVidRefMode('omni')
       }
 
       const stagedImgs = await Promise.all(
@@ -1572,12 +1836,27 @@ export const QuickCreateView: React.FC = () => {
           .slice(0, Math.max(0, QUICK_OMNI_LIMITS.audio - refAudioPaths.length))
           .map(stagePickedMedia)
       )
-      if (stagedImgs.length) setRefPaths((prev) => [...prev, ...stagedImgs])
-      if (stagedVids.length) setRefVideoPaths((prev) => [...prev, ...stagedVids])
-      if (stagedAuds.length) setRefAudioPaths((prev) => [...prev, ...stagedAuds])
+      const appendUniqueCapped = (limit: number, incoming: string[]) => (prev: string[]) => {
+        const seen = new Set(prev)
+        const next = [...prev]
+        for (const p of incoming) {
+          if (!seen.has(p) && next.length < limit) {
+            seen.add(p)
+            next.push(p)
+          }
+        }
+        return next
+      }
+      if (stagedImgs.length) setRefPaths(appendUniqueCapped(QUICK_OMNI_LIMITS.image, stagedImgs))
+      if (stagedVids.length)
+        setRefVideoPaths(appendUniqueCapped(QUICK_OMNI_LIMITS.video, stagedVids))
+      if (stagedAuds.length)
+        setRefAudioPaths(appendUniqueCapped(QUICK_OMNI_LIMITS.audio, stagedAuds))
       const total = stagedImgs.length + stagedVids.length + stagedAuds.length
       if (total > 0) {
         pushToast('success', `已拖入 ${total} 份参考素材`)
+      } else {
+        pushToast('info', '参考素材已达模型数量上限')
       }
     } catch (err) {
       pushToast('error', String(err))
@@ -1585,6 +1864,84 @@ export const QuickCreateView: React.FC = () => {
       setStagingRefs(false)
     }
   }
+
+  // WebUI 浏览器 HTML5 拖放上传支持（自动按当前模式载入首尾帧 / 全能参考 / 修图原图 / 超清视频）
+  const handleQuickDroppedFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    setStagingRefs(true)
+    try {
+      const uploadedPaths = await uploadBrowserFiles(files)
+      if (uploadedPaths.length === 0) return
+      await handleQuickDroppedPaths(uploadedPaths)
+    } catch (err) {
+      pushToast('error', String(err))
+    } finally {
+      setStagingRefs(false)
+    }
+  }
+
+  const handleQuickDroppedPathsRef = useRef(handleQuickDroppedPaths)
+  handleQuickDroppedPathsRef.current = handleQuickDroppedPaths
+
+  const triggerCurrentRunRef = useRef<() => void>(() => {})
+  triggerCurrentRunRef.current = () => {
+    if (stagingRefs) return
+    if (tab === 'video') void handleRunVideo()
+    else if (tab === 'image') void handleRunImage()
+    else void handleRunUpscale()
+  }
+
+  // Ctrl+Enter / Cmd+Enter 快捷键触发当前标签页生成（与「关于我们」快捷键提示对齐）
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter') return
+      if (
+        document.querySelector(
+          '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
+        )
+      ) {
+        return
+      }
+      e.preventDefault()
+      triggerCurrentRunRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  // Tauri 桌面端原生文件拖放支持
+  useEffect(() => {
+    if (!isDesktop) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (disposed) return
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            setDragHovering(true)
+          } else if (event.payload.type === 'drop') {
+            setDragHovering(false)
+            if (event.payload.paths?.length) {
+              void handleQuickDroppedPathsRef.current(event.payload.paths)
+            }
+          } else {
+            setDragHovering(false)
+          }
+        })
+        .then((fn) => {
+          if (disposed) fn()
+          else unlisten = fn
+        })
+        .catch(() => {})
+    } catch {
+      // ignore
+    }
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [isDesktop])
 
   // 支持从底部「最近快速创作」直接拖入当前创作页（零重复上传）
   const handleDroppedQuickItem = (item: Pick<QuickOutputItem, 'kind' | 'relPath' | 'prompt'>) => {
@@ -1794,7 +2151,10 @@ export const QuickCreateView: React.FC = () => {
       {/* 左侧创作控制面板 */}
       <aside className="flex w-[430px] shrink-0 flex-col border-r border-[var(--studio-border)] bg-[var(--studio-surface)]">
         <div className="border-b border-[var(--studio-border)] p-4">
-          <Tabs value={tab} onValueChange={(v) => setTab(v as QuickMode)}>
+          {professional ? <div className="flex items-center justify-between">
+            <strong className="text-sm">{tab === 'image' ? '图片参数' : tab === 'upscale' ? '超清参数' : 'H3 视频参数'}</strong>
+            <span className="text-xs text-muted-foreground">{(tab === 'image' ? hasH3Image || hasIdeogram : tab === 'upscale' ? anyUpscalerReady : doctor?.inventory.videoReady) ? '模型已就绪' : '请在模型中心检查权重'}</span>
+          </div> : <Tabs value={tab} onValueChange={(v) => setTab(v as QuickMode)}>
             <TabsList className="grid w-full grid-cols-3">
               <TabsTrigger value="video" className="gap-1.5">
                 <IconMovie className="size-4.5" />
@@ -1809,13 +2169,54 @@ export const QuickCreateView: React.FC = () => {
                 超清放大
               </TabsTrigger>
             </TabsList>
-          </Tabs>
+          </Tabs>}
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-5">
           {tab === 'video' && (
             <>
               <div className="flex flex-col gap-2">
+                {professional && <div className="mb-3 grid gap-2 text-sm">
+                  <label className="grid gap-2 font-semibold">视频主模型
+                    <select className="w-full rounded-lg border bg-background p-2 font-normal"
+                      value={vidPreset === 'turbo_draft' && vidTurboEngine === 'fasth3' ? 'fasth3' :
+                        vidRefMode === 'omni' || vidRefmodId || !doctor?.inventory.hasFl2va ? 'ref2va' : 'fl2va'}
+                      onChange={e => {
+                        const v = e.target.value
+                        if (v === 'fasth3') {
+                          if (vidRefMode === 'keyframes') setVidRefMode('none')
+                          setVidPreset('turbo_draft')
+                          setVidTurboEngine('fasth3')
+                        } else {
+                          if (vidTurboEngine === 'fasth3') setVidTurboEngine('auto')
+                          if (v === 'ref2va') setVidRefMode('omni')
+                          else { setVidRefMode('none'); setVidRefmodId('') }
+                        }
+                      }}>
+                      {doctor?.inventory.hasFl2va && <option value="fl2va">H3 FL2VA · 文生视频 / 首尾帧</option>}
+                      {doctor?.inventory.hasRef2va && <option value="ref2va">H3 Ref2VA · 全能参考 / 角色卡</option>}
+                      {hasFasth3 && <option value="fasth3">FastH3 · 8 步</option>}
+                      {!doctor?.inventory.videoReady && !hasFasth3 && <option disabled>未检测到可用模型</option>}
+                    </select>
+                  </label>
+                  <p className="text-xs text-muted-foreground">主模型与参考模式联动。切换参考模式或出片档位时，请核对上方模型。</p>
+                  {hasExtraTurboEngines && <label className="grid gap-2 font-semibold">加速模型
+                    <select className="w-full rounded-lg border bg-background p-2 font-normal"
+                      value={vidPreset === 'turbo_draft' ? vidTurboEngine : 'standard'}
+                      onChange={e => {
+                        if (e.target.value === 'standard') { setVidPreset('standard'); setVidTurboEngine('auto'); return }
+                        setVidPreset('turbo_draft')
+                        setVidTurboEngine(e.target.value as typeof vidTurboEngine)
+                      }}>
+                      <option value="standard">按画质档位生成</option>
+                      <option value="auto">默认加速</option>
+                      {hasAnyflow2 && <option value="anyflow2">AnyFlow · 4 步</option>}
+                      {hasPih34step && <option value="pih3_4step" disabled={vidDuration > AUTO_WINDOW_THRESHOLD_SEC}>π-H3 · 4 步 · 最长 15 秒</option>}
+                      {hasPih32step && <option value="pih3_2step" disabled={vidDuration > AUTO_WINDOW_THRESHOLD_SEC}>π-H3 · 2 步 · 最长 15 秒</option>}
+                      {hasFasth3 && <option value="fasth3" disabled={vidRefMode === 'keyframes'}>FastH3 · 8 步 · 不支持首尾帧</option>}
+                    </select>
+                  </label>}
+                </div>}
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-sm font-semibold text-foreground">画面与动作描述</label>
                   <PromptOptimizeButton
@@ -1872,7 +2273,7 @@ export const QuickCreateView: React.FC = () => {
                   <span className="text-sm font-semibold text-foreground">参考模式</span>
                   <span className="text-xs text-muted-foreground">
                     {vidRefMode === 'none'
-                      ? '纯文本驱动'
+                      ? (vidRefmodId ? '文字与角色卡' : '纯文本驱动')
                       : vidRefMode === 'keyframes'
                         ? '首帧图生 / 首尾帧过渡'
                         : '图 / 音 / 视多模态参考'}
@@ -1958,7 +2359,7 @@ export const QuickCreateView: React.FC = () => {
                               <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent px-2.5 py-1.5 text-[11px] font-medium text-white">
                                 {slot.label}
                               </div>
-                              <div className="absolute right-1.5 top-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                              <div className="absolute right-1.5 top-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                                 <button
                                   type="button"
                                   title="从历史选择"
@@ -1973,7 +2374,7 @@ export const QuickCreateView: React.FC = () => {
                                   type="button"
                                   title="更换图片"
                                   onClick={async () => {
-                                    const res = await telaApi.pickMediaFiles('image', false)
+                                    const res = await pickFilesSafely('image', false)
                                     if (res[0]) slot.setPath(await stagePickedMedia(res[0]))
                                   }}
                                   className="flex size-6 items-center justify-center rounded-md bg-black/65 text-white hover:bg-black/85 cursor-pointer"
@@ -1995,7 +2396,7 @@ export const QuickCreateView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const res = await telaApi.pickMediaFiles('image', false)
+                                  const res = await pickFilesSafely('image', false)
                                   if (res[0]) slot.setPath(await stagePickedMedia(res[0]))
                                 }}
                                 className="flex flex-col items-center gap-1 transition hover:text-foreground cursor-pointer"
@@ -2045,6 +2446,58 @@ export const QuickCreateView: React.FC = () => {
                 )}
               </div>
 
+              <section aria-label="RefMod 角色卡" className="flex flex-col gap-2 rounded-xl border border-[var(--studio-border)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold">角色卡 <span className="text-xs font-normal text-muted-foreground">RefMod · 可选</span></span>
+                  <button type="button" className="cursor-pointer text-xs text-[var(--studio-accent)] hover:underline"
+                    onClick={() => void refreshModels()}>刷新列表</button>
+                </div>
+                {!cards.length && !vidRefmodId ? (
+                  <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                    <span>还没有角色卡，可在创作工具或导演台的「剧组资产」制作。</span>
+                    <Button size="xs" variant="secondary" onClick={() => setHomeSection('tools')}>去制作</Button>
+                  </div>
+                ) : (
+                  <Select value={vidRefmodId ? 'card:' + vidRefmodId : 'none'}
+                    onValueChange={(value) => setVidRefmodId(value === 'none' ? '' : value.slice(5))}>
+                    <SelectTrigger aria-label="选择角色卡"><SelectValue placeholder="不使用角色卡" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">不使用角色卡</SelectItem>
+                      {vidRefmodId && !selectedCard && (
+                        <SelectItem value={'card:' + vidRefmodId} disabled>未找到 · {vidRefmodId}</SelectItem>
+                      )}
+                      {cards.map(card => (
+                        <SelectItem value={'card:' + card.name} key={card.name}>
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            {card.thumbRelPath && <img className="size-5 rounded object-cover" alt=""
+                              src={buildThumbUrl(card.thumbRelPath, null, 80)} />}
+                            <span className="max-w-60 truncate">{card.name}</span>
+                            {card.isExternal && <span className="text-xs text-muted-foreground">共享</span>}
+                          </span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+                {cardIssue ? (
+                  <div role="alert" className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-200">
+                    {cardIssue}
+                    <button type="button" className="ml-2 cursor-pointer font-medium underline"
+                      onClick={() => setVidRefmodId('')}>移除角色卡</button>
+                  </div>
+                ) : selectedCard ? (
+                  <div className="flex flex-col gap-2 py-1">
+                    {selectedCard.description && <p className="line-clamp-2 break-all text-xs text-muted-foreground">{selectedCard.description}</p>}
+                    <div className="flex justify-between text-xs text-muted-foreground">
+                      <span>角色卡约束强度</span>
+                      <span className="font-mono tabular-nums text-foreground">{vidRefmodStrength.toFixed(2)}</span>
+                    </div>
+                    <Slider aria-label="角色卡约束强度" min={0} max={1} step={0.05} value={[vidRefmodStrength]}
+                      onValueChange={([v]) => setVidRefmodStrength(v)} />
+                  </div>
+                ) : null}
+              </section>
+
               {/* 画幅与时长 */}
               <div className="flex flex-col gap-2">
                 <span className="text-sm font-semibold text-foreground">画幅比例</span>
@@ -2086,7 +2539,7 @@ export const QuickCreateView: React.FC = () => {
                     )}
                   </div>
                   <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                    {vidDuration}s · {snapMinimaxFrames(vidDuration, 24)}帧
+                    {vidDuration}s · {snapMinimaxFrames(vidDuration, 24)}帧 · 约{framesToSeconds(snapMinimaxFrames(vidDuration, 24), 24)}s
                   </span>
                 </div>
                 <Slider
@@ -2179,7 +2632,7 @@ export const QuickCreateView: React.FC = () => {
                   })}
                 </div>
 
-                {vidPreset === 'turbo_draft' && hasExtraTurboEngines && (
+                {!professional && vidPreset === 'turbo_draft' && hasExtraTurboEngines && (
                   <div className="mt-1 flex flex-col gap-1.5 rounded-xl border border-[var(--studio-border)] bg-[var(--studio-surface-2)]/35 p-2.5">
                     <span className="text-xs font-medium text-muted-foreground">加速引擎</span>
                     <div className="flex flex-wrap gap-1.5">
@@ -2320,7 +2773,7 @@ export const QuickCreateView: React.FC = () => {
                     <div
                       className={cn(
                         'group relative aspect-video overflow-hidden rounded-xl border bg-[var(--studio-surface-2)] transition',
-                        quickDropHover && draggingQuickItem?.kind === 'image'
+                        quickDropHover && draggingQuickIsImage
                           ? 'border-[var(--studio-accent)] ring-2 ring-blue-500/25'
                           : 'border-[var(--studio-border)]'
                       )}
@@ -2357,7 +2810,7 @@ export const QuickCreateView: React.FC = () => {
                           size="xs"
                           variant="secondary"
                           onClick={async () => {
-                            const files = await telaApi.pickMediaFiles('image', false)
+                            const files = await pickFilesSafely('image', false)
                             if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
                           }}
                         >
@@ -2379,19 +2832,19 @@ export const QuickCreateView: React.FC = () => {
                         <button
                           type="button"
                           onClick={async () => {
-                            const files = await telaApi.pickMediaFiles('image', false)
+                            const files = await pickFilesSafely('image', false)
                             if (files[0]) setImgSrcPath(await stagePickedMedia(files[0]))
                           }}
                           className={cn(
                             'flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed py-4 px-4 text-sm font-medium text-foreground transition cursor-pointer',
-                            quickDropHover && draggingQuickItem?.kind === 'image'
+                            quickDropHover && draggingQuickIsImage
                               ? 'border-[var(--studio-accent)] bg-blue-500/10 ring-2 ring-blue-500/20'
                               : 'border-[var(--studio-border-strong)] bg-[var(--studio-surface-2)]/45 hover:border-[var(--studio-accent)]'
                           )}
                         >
                           <IconUpload className="size-5 shrink-0 text-[var(--studio-accent)]" />
                           <span className="truncate max-w-[260px]">
-                            {quickDropHover && draggingQuickItem?.kind === 'image'
+                            {quickDropHover && draggingQuickIsImage
                               ? '松开载入此图片'
                               : imgSrcPath
                                 ? shortName(imgSrcPath)
@@ -2446,7 +2899,7 @@ export const QuickCreateView: React.FC = () => {
                         <button
                           type="button"
                           onClick={async () => {
-                            const files = await telaApi.pickMediaFiles('image', true)
+                            const files = await pickFilesSafely('image', true)
                             if (!files.length) return
                             const rem = Math.max(0, 4 - imgRefPaths.length)
                             const staged = await Promise.all(files.slice(0, rem).map(stagePickedMedia))
@@ -2478,8 +2931,9 @@ export const QuickCreateView: React.FC = () => {
                           />
                           <button
                             type="button"
+                            title="移除参考图"
                             onClick={() => setImgRefPaths((prev) => prev.filter((x) => x !== rp))}
-                            className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 hover:bg-rose-600 cursor-pointer"
+                            className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-rose-600 cursor-pointer"
                           >
                             <IconX className="size-3" />
                           </button>
@@ -2499,6 +2953,11 @@ export const QuickCreateView: React.FC = () => {
                     value={imgPrompt}
                     onChange={setImgPrompt}
                     kind={effectiveImgIsIdeogram ? 'ideogram' : 'image'}
+                    image={{
+                      mode: imgMode,
+                      source: imgMode === 'edit' ? imgSrcPath : null,
+                      refs: effectiveImgIsIdeogram || imgMode === 'edit' ? imgRefPaths : []
+                    }}
                   />
                 </div>
                 <Textarea
@@ -2770,7 +3229,7 @@ export const QuickCreateView: React.FC = () => {
                         size="xs"
                         variant="secondary"
                         onClick={async () => {
-                          const files = await telaApi.pickMediaFiles(
+                          const files = await pickFilesSafely(
                             upMediaMode === 'image' ? 'image' : 'video',
                             false
                           )
@@ -2794,7 +3253,7 @@ export const QuickCreateView: React.FC = () => {
                     <button
                       type="button"
                       onClick={async () => {
-                        const files = await telaApi.pickMediaFiles(
+                        const files = await pickFilesSafely(
                           upMediaMode === 'image' ? 'image' : 'video',
                           false
                         )
@@ -3266,28 +3725,23 @@ export const QuickCreateView: React.FC = () => {
 
         {/* 底部主操作栏 */}
         <div className="shrink-0 border-t border-[var(--studio-border)] p-4">
-          {isLiveRunning ? (
-            <div className="flex items-center gap-2">
-              <Button size="lg" variant="secondary" disabled className="flex-1">
-                <IconLoader2 className="size-5 animate-spin text-[var(--studio-accent)]" />
-                {activeLiveJob ? activeLiveJob.phaseLabel : '推理生成中…'}
-              </Button>
-              <Button size="lg" variant="destructive" onClick={() => void cancelRender()}>
-                <IconPlayerStop className="size-5" />
-                停止
-              </Button>
-            </div>
-          ) : (
             <Button
               size="lg"
               className="w-full h-11 text-[15px]"
+              disabled={stagingRefs}
+              title={tab === 'video' && cardIssue ? cardIssue : undefined}
               onClick={() => {
                 if (tab === 'video') void handleRunVideo()
                 else if (tab === 'image') void handleRunImage()
                 else void handleRunUpscale()
               }}
             >
-              {tab === 'video' ? (
+              {queued > 0 || paused ? (
+                <>
+                  <IconListDetails className="size-5" />
+                  {tab === 'video' ? '视频' : tab === 'image' ? '图片' : '高清放大'}加入队列
+                </>
+              ) : tab === 'video' ? (
                 <>
                   <IconBolt className="size-5" />
                   立即生成视频
@@ -3312,7 +3766,6 @@ export const QuickCreateView: React.FC = () => {
                 </>
               )}
             </Button>
-          )}
         </div>
       </aside>
 
@@ -3360,7 +3813,7 @@ export const QuickCreateView: React.FC = () => {
               {selectedIsImage && (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button variant="secondary" size="sm" disabled={isLiveRunning} className="gap-1.5">
+                    <Button variant="secondary" size="sm" className="gap-1.5">
                       <IconLayersIntersect className="size-4 text-emerald-500" />
                       二次采样
                       <IconChevronDown className="size-3.5 opacity-70" />
@@ -3406,7 +3859,7 @@ export const QuickCreateView: React.FC = () => {
               )}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant="secondary" size="sm" disabled={isLiveRunning} className="gap-1.5">
+                  <Button variant="secondary" size="sm" className="gap-1.5">
                     <IconSparkles className="size-4 text-[var(--studio-accent)]" />
                     超清放大
                     <IconChevronDown className="size-3.5 opacity-70" />
@@ -3519,13 +3972,33 @@ export const QuickCreateView: React.FC = () => {
                 variant="ghost"
                 size="icon-sm"
                 title="删除此作品"
-                onClick={() => void handleDelete(selectedItem.id)}
+                onClick={() => setDeleteConfirmItem(selectedItem)}
               >
                 <IconTrash className="size-4.5 text-muted-foreground hover:text-rose-500" />
               </Button>
             </div>
           )}
         </div>
+
+        {/* 后台快速创作任务失败横幅（如刷新页面后恢复到的失败任务） */}
+        {failedLiveJob && !isLiveRunning && (
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex min-w-0 items-center gap-2">
+              <IconAlertTriangle className="size-4 shrink-0" />
+              <span className="truncate font-medium">
+                上次快速创作失败：{failedLiveJob.error || failedLiveJob.phaseLabel || '任务执行异常'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => clearJobError('quick_lab')}
+              className="shrink-0 rounded-md p-1 hover:bg-rose-500/15 cursor-pointer"
+              title="关闭提示"
+            >
+              <IconX className="size-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* 主预览区（直角广播审片画框，无圆角裁切） */}
         <div className="studio-stage-bg relative flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
@@ -3563,6 +4036,7 @@ export const QuickCreateView: React.FC = () => {
           ) : selectedItem ? (
             compareOn && selectedItem.sourceRelPath ? (
               <BeforeAfterSlider
+                key={`${selectedItem.id}:${selectedItem.relPath}`}
                 kind={selectedIsImage ? 'image' : 'video'}
                 leftUrl={
                   selectedIsImage
@@ -3672,7 +4146,7 @@ export const QuickCreateView: React.FC = () => {
           >
             <span className="pointer-events-none absolute left-1/2 top-1.5 h-1 w-9 -translate-x-1/2 rounded-full bg-[var(--studio-border-strong)] transition-colors group-hover:bg-[var(--studio-accent)]/70" />
             <div className="flex min-w-0 items-center gap-2">
-              <span className="text-foreground">最近快速创作</span>
+              <span className="text-foreground">{professional ? '最近创作' : '最近快速创作'}</span>
               <span className="font-mono tabular-nums text-muted-foreground">({history.length})</span>
             </div>
             <button
@@ -3735,7 +4209,7 @@ export const QuickCreateView: React.FC = () => {
                       setDraggingQuickItem(null)
                       setQuickDropHover(false)
                     }}
-                    onClick={() => setSelectedId(item.id)}
+                    onClick={() => { setReviewing(true); setSelectedId(item.id) }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
@@ -3781,6 +4255,7 @@ export const QuickCreateView: React.FC = () => {
                     <button
                       type="button"
                       title="查看生成参数详情"
+                      onKeyDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation()
                         setSelectedId(item.id)
@@ -3825,14 +4300,70 @@ export const QuickCreateView: React.FC = () => {
         onClose={() => setDetailRecord(null)}
         onPromoteToProject={(qid) => void promoteQuickItemToProject(qid)}
         onDeleteCustom={async (rec) => {
-          if (rec.quickItemId) {
-            await handleDelete(rec.quickItemId)
-          }
+          if (rec.quickItemId && !(await handleDelete(rec.quickItemId))) return false
           if (!rec.id.startsWith('quick_fallback_')) {
             await telaApi.deleteGenerationRecord(rec.id, false).catch(() => {})
+          } else if (rec.quickItemId && rec.outputRelPath) {
+            const matched = await findMatchingHistoryRecord({
+              id: rec.quickItemId,
+              relPath: rec.outputRelPath,
+              prompt: rec.prompt
+            }).catch(() => null)
+            if (matched) {
+              await telaApi.deleteGenerationRecord(matched.id, false).catch(() => {})
+            }
           }
         }}
       />
+
+      {/* 删除快速创作作品确认弹窗 */}
+      <Dialog
+        open={Boolean(deleteConfirmItem)}
+        onOpenChange={(next) => {
+          if (!deletingItem && !next) setDeleteConfirmItem(null)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认删除此作品？</DialogTitle>
+            <DialogDescription>
+              将永久删除该条快速创作记录及其本地输出文件，此操作不可撤销。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              disabled={deletingItem}
+              onClick={() => setDeleteConfirmItem(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={deletingItem || !deleteConfirmItem}
+              onClick={async () => {
+                if (!deleteConfirmItem) return
+                setDeletingItem(true)
+                try {
+                  const target = deleteConfirmItem
+                  const ok = await handleDelete(target.id)
+                  if (!ok) return
+                  const matched = await findMatchingHistoryRecord(target).catch(() => null)
+                  if (matched) {
+                    await telaApi.deleteGenerationRecord(matched.id, false).catch(() => {})
+                  }
+                  setDeleteConfirmItem(null)
+                } finally {
+                  setDeletingItem(false)
+                }
+              }}
+            >
+              <IconTrash />
+              {deletingItem ? '删除中…' : '确认删除'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 通用历史素材选择器（支持从历史上传 / 生成历史复用） */}
       {historyPicker && (

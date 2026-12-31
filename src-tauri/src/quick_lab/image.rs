@@ -15,13 +15,13 @@ use crate::media::ffmpeg;
 use crate::paths::{AppConfig, AppPaths};
 use crate::project::store::now_ms;
 use crate::quick_lab::store::{
-    push_history_item, quick_dir, resolve_input_path, stage_quick_input,
+    push_history_item, quick_dir, resolve_input_path, staged_inputs,
 };
 use crate::quick_lab::{QuickImageRequest, QuickOutputItem};
 use crate::tela::cli::run_tela_cli_render;
 use crate::tela::compiler::compute_image_dimensions;
 use crate::tela::controller::{ProgressReporter, RenderController};
-use crate::tela::doctor::{resolve_image_model, scan_model_inventory};
+use crate::tela::doctor::{resolve_image_model_strict, scan_model_inventory};
 use crate::tela::image_exec::{
     build_canvas_refine_body, build_image_latent_upscaler_spec, clamp_base_dims_for_latent_upscale,
     compute_scaled_image_dims, execute_image_pass, format_scale_token, ImageModelCaps,
@@ -67,8 +67,7 @@ pub async fn run_quick_image_with_source(
     }
 
     let inv = scan_model_inventory(paths, cfg);
-    let selected_model = resolve_image_model(&inv, req.model.as_deref(), is_edit)
-        .ok_or_else(|| AppError::msg("未找到可用的生图/视频主模型，请先在「模型中心」安装核心权重"))?;
+    let selected_model = resolve_image_model_strict(&inv, req.model.as_deref(), is_edit)?;
     let caps = ImageModelCaps::from_model(&selected_model);
     let effective_mp = req.megapixels.clamp(0.5, caps.max_mp);
     let sp_scale = req.second_pass_scale.unwrap_or(1.5).clamp(1.0, 2.0);
@@ -129,7 +128,7 @@ pub async fn run_quick_image_with_source(
         "output_format": "png",
     });
     let obj = body.as_object_mut().unwrap();
-    if let Some(s) = req.seed.filter(|&x| x > 0) {
+    if let Some(s) = req.seed.filter(|&x| x >= 0) {
         obj.insert("seed".into(), json!(s));
     }
     if caps.is_ideogram {
@@ -139,15 +138,17 @@ pub async fn run_quick_image_with_source(
     if is_edit {
         if let Some(src_str) = req.source_image_path.as_deref() {
             let src_abs = resolve_input_path(paths, src_str)?;
-            obj.insert("image".into(), json!(src_abs.to_string_lossy().to_string()));
             let src_dir = quick_dir(paths).join("sources");
             fs::create_dir_all(&src_dir)?;
             let uid = &Uuid::new_v4().simple().to_string()[..10];
             let ext = src_abs.extension().and_then(|s| s.to_str()).unwrap_or("png");
             let dst = src_dir.join(format!("img_src_{uid}.{ext}"));
             if fs::copy(&src_abs, &dst).is_ok() {
+                obj.insert("image".into(), json!(dst.to_string_lossy().to_string()));
                 source_rel_path = paths.to_rel_path(&dst);
                 copied_src_abs = Some(dst);
+            } else {
+                obj.insert("image".into(), json!(src_abs.to_string_lossy().to_string()));
             }
         }
         if caps.is_ideogram {
@@ -156,6 +157,7 @@ pub async fn run_quick_image_with_source(
             }
         }
     }
+    let mut stage = staged_inputs(paths);
     for rp in req
         .ref_image_paths
         .iter()
@@ -166,14 +168,17 @@ pub async fn run_quick_image_with_source(
         if req.source_image_path.as_deref().map(str::trim) == Some(rp) {
             continue;
         }
-        let abs = resolve_input_path(paths, rp)?;
-        let staged = stage_quick_input(paths, rp)
-            .ok()
-            .or_else(|| paths.to_rel_path(&abs));
-        if let Some(rel) = staged {
-            extra_ref_rels.push(rel);
-        }
-        extra_ref_abs.push(abs.to_string_lossy().to_string());
+        let (rel, staged_abs) = match stage(rp) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(p) = &copied_src_abs {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+        extra_ref_rels.push(rel);
+        extra_ref_abs.push(staged_abs.to_string_lossy().to_string());
     }
     if !extra_ref_abs.is_empty() {
         obj.insert("refs".into(), json!(extra_ref_abs));
@@ -337,12 +342,39 @@ pub async fn run_quick_image_with_source(
             if let Some(p) = &copied_src_abs {
                 let _ = fs::remove_file(p);
             }
-            reporter.terminal_err(
-                &err.to_string(),
-                "二轮细化失败",
-                started.elapsed().as_secs_f64(),
-                0,
+            let msg = err.to_string();
+            let is_cancel = msg.contains("已取消");
+            let mut rec = GenerationRecord::new(
+                history_source,
+                "image",
+                task_kind,
+                if is_cancel { "cancelled" } else { "failed" },
+                submitted_at,
+                started.elapsed().as_millis() as i64,
+                req.prompt.trim(),
             );
+            rec.model = Some(pass1.used_model.clone());
+            rec.preset = Some(req.mode.clone());
+            rec.aspect_ratio = Some(req.aspect_ratio.clone());
+            rec.width = Some(w2);
+            rec.height = Some(h2);
+            rec.frames = Some(1);
+            rec.steps = Some(steps2);
+            rec.seed = req.seed;
+            rec.ref_mode = if is_edit { Some("edit".into()) } else { None };
+            rec.execution_path = Some("cli_two_pass".into());
+            rec.error = if is_cancel { None } else { Some(msg.clone()) };
+            rec.extra_params = json!({
+                "megapixels": effective_mp,
+                "secondPass": true,
+                "secondPassMethod": "two_pass_canvas",
+                "secondPassScale": sp_scale,
+                "secondPassDenoise": sp_denoise,
+                "secondPassSteps": steps2,
+                "vramBudget": cfg.vram_budget,
+            });
+            let _ = history::record_generation(Some(app), paths, rec);
+            reporter.terminal_err(&msg, "二轮细化失败", started.elapsed().as_secs_f64(), 0);
             return Err(err);
         }
         exec_path = "cli_two_pass";

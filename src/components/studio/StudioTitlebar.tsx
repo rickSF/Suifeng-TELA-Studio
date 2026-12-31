@@ -1,3 +1,5 @@
+import { useQueue, countQueue } from '@/stores/renderQueue'
+import { ComputeButton } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import React, { useEffect, useState } from 'react'
 import {
@@ -10,13 +12,12 @@ import {
   FolderArchive,
   FolderOpen,
   Keyboard,
-  Loader2,
+  ListOrdered,
   MoreHorizontal,
   Play,
   Redo2,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Undo2
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -40,6 +41,7 @@ import { Separator } from '@/components/ui/primitives'
 import { VramGaugePill } from '@/components/studio/VramGaugePill'
 import { WindowControls } from '@/components/studio/WindowControls'
 import { ExportMovieDialog } from '@/features/director/ExportMovieDialog'
+import { updateDocumentTitle } from '@/shared/lib/studioRouter'
 import { isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
 import {
   ASPECT_RATIO_OPTIONS,
@@ -62,8 +64,7 @@ interface Props {
 export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAdvanced }) => {
   const project = useStudioStore((s) => s.activeProject)
   const doctor = useStudioStore((s) => s.doctor)
-  const liveJobs = useStudioStore((s) => s.liveJobs)
-  const mvBatchProjectId = useStudioStore((s) => s.mvBatchProjectId)
+  const queueCount = useQueue(countQueue)
   const dirty = useStudioStore((s) => s.dirty)
   const saving = useStudioStore((s) => s.saving)
   const canUndo = useStudioStore((s) => s.undoStack.length > 0)
@@ -75,7 +76,6 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const duplicateProject = useStudioStore((s) => s.duplicateProject)
   const runBatch = useStudioStore((s) => s.runBatch)
   const upscaleBatch = useStudioStore((s) => s.upscaleBatch)
-  const cancelRender = useStudioStore((s) => s.cancelRender)
   const pushToast = useStudioStore((s) => s.pushToast)
 
   const [canvasOpen, setCanvasOpen] = useState(false)
@@ -87,6 +87,7 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [batchSubmitting, setBatchSubmitting] = useState(false)
+  const [exportingPack, setExportingPack] = useState(false)
 
   useEffect(() => {
     if (project) setTitleDraft(project.title)
@@ -94,10 +95,6 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
 
   if (!project) return null
 
-  const activeJobCount = Object.values(liveJobs).filter(
-    (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
-  ).length
-  const isBusy = activeJobCount > 0 || batchSubmitting || mvBatchProjectId === project.id
   const hasRenderedShots = Boolean(project.shots.some((s) => s.takes.length > 0))
   const unrenderedIds = project.shots.filter((s) => s.takes.length === 0).map((s) => s.id)
   const selectedIds = project.shots.filter((s) => s.selectedForRun).map((s) => s.id)
@@ -158,19 +155,31 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
     const clean = titleDraft.trim()
     if (clean && clean !== project.title) {
       updateProject((p) => ({ ...p, title: clean }), true)
+      updateDocumentTitle(
+        { viewMode: 'project', projectId: project.id, shotId: useStudioStore.getState().activeShotId },
+        clean
+      )
     } else {
       setTitleDraft(project.title)
     }
   }
 
   const handleExportPack = async () => {
+    if (exportingPack) {
+      pushToast('info', '正在打包工程包，请稍候…')
+      return
+    }
     const targetPath = await telaApi.pickExportPackPath(project.title || 'project')
     if (!targetPath) return
+    setExportingPack(true)
+    pushToast('info', `正在打包工程「${project.title}」，请稍候…`)
     try {
       await telaApi.exportProjectPack(project.id, targetPath)
       pushToast('success', '导演工程包已备份导出')
     } catch (err) {
       pushToast('error', String(err))
+    } finally {
+      setExportingPack(false)
     }
   }
 
@@ -609,14 +618,15 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
 
       {/* 右侧：GPU/VRAM 仪表 + 批量超清 + 导出 + 批量生成主按钮 + 窗口按钮 */}
       <div className="flex items-center gap-2 shrink-0">
-        <VramGaugePill />
+        <ComputeButton />
+          <VramGaugePill />
 
         {availableUpscalers.length > 0 && (
           <Popover open={batchUpscaleOpen} onOpenChange={setBatchUpscaleOpen}>
             <PopoverTrigger asChild>
               <button
                 type="button"
-                disabled={!hasRenderedShots || isBusy}
+                disabled={!hasRenderedShots || batchSubmitting}
                 title="批量对多个分镜执行超清放大"
                 className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--studio-border)] bg-[var(--studio-surface-2)] px-3.5 text-[13px] font-semibold text-foreground transition-colors hover:bg-[var(--studio-surface-3)] disabled:opacity-40 cursor-pointer"
               >
@@ -733,33 +743,18 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
           </DropdownMenuContent>
         </DropdownMenu>
 
-        {isBusy ? (
-          <div className="flex items-center gap-1.5">
-            <Button size="pill" variant="secondary" disabled className="opacity-90">
-              <Loader2 className="animate-spin text-[var(--studio-accent)]" />
-              {project.syncToAudio
-                ? 'MV 已出片 ' + (project.shots.length - unrenderedIds.length) + '/' + project.shots.length
-                : '生成中 (' + Math.max(1, activeJobCount) + ')'}
-            </Button>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  size="icon"
-                  variant="destructive"
-                  className="rounded-full"
-                  onClick={() => void cancelRender()}
-                  aria-label="停止生成"
-                >
-                  <Square className="size-3.5 fill-current" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>停止当前生成任务</TooltipContent>
-            </Tooltip>
-          </div>
-        ) : (
+        <Button size="pill" variant="secondary" onClick={async () => {
+          const studio = useStudioStore.getState()
+          await studio.flushSave()
+          if (!useStudioStore.getState().dirty) await goHome('queue')
+        }} title="查看全部项目的任务队列">
+          <ListOrdered className="size-4" />
+          队列{queueCount > 0 ? ' ' + queueCount : ''}
+        </Button>
           <div className="inline-flex items-center rounded-full bg-[var(--studio-primary)] text-[var(--studio-primary-ink)] shadow-xs overflow-hidden">
             <button
               type="button"
+              disabled={batchSubmitting}
               onClick={() => void handleBatchRun(defaultBatchTargets)}
               className="inline-flex h-9 items-center gap-1.5 pl-4 pr-2.5 text-[13.5px] font-semibold transition hover:opacity-90 cursor-pointer"
               title="批量生成已勾选分镜"
@@ -804,7 +799,6 @@ export const StudioTitlebar: React.FC<Props> = ({ theme, onToggleTheme, onOpenAd
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
-        )}
 
         <WindowControls theme={theme} onToggleTheme={onToggleTheme} />
       </div>

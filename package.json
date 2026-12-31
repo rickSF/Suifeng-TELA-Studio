@@ -1,12 +1,14 @@
 {
   "name": "tela-studio",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.5",
   "type": "module",
   "description": "TELA Studio - 零命令行 AI 视频导演工作台（基于 sfumato-ai/tela）",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/studio-version.mjs check && tsc --noEmit && vite build",
+    "version:check": "node scripts/studio-version.mjs check",
+    "version:next": "node scripts/studio-version.mjs next",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",

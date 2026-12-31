@@ -15,7 +15,16 @@ use crate::project::store;
 
 pub(super) async fn tool_inspect_media(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let rel = req_str(args, "relPath")?;
-    let abs = ctx.paths.resolve_safe_rel_path(&rel)?;
+    let abs = ctx.paths.resolve_safe_rel_path_in(
+        &rel,
+        &[
+            "projects/",
+            "outputs/",
+            "data/live_preview/",
+            "data/uploads/",
+            "models/refmods/",
+        ],
+    )?;
     if !abs.is_file() {
         return Err(AppError::msg(format!("媒体文件不存在: {rel}")));
     }
@@ -155,7 +164,9 @@ async fn run_ffmpeg_quick(
 pub(super) async fn tool_capture_video_frame(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let project_id = req_str(args, "projectId")?;
     let video_rel = req_str(args, "videoRelPath")?;
-    let vid_abs = ctx.paths.resolve_safe_rel_path(&video_rel)?;
+    let vid_abs = ctx
+        .paths
+        .resolve_safe_rel_path_in(&video_rel, &["projects/", "outputs/", "data/uploads/"])?;
     let position = opt_str(args, "position").unwrap_or_else(|| "time".to_string());
     let time_sec = match position.as_str() {
         "first" => 0.05,
@@ -166,7 +177,7 @@ pub(super) async fn tool_capture_video_frame(ctx: &McpContext, args: &Value) -> 
         _ => args.get("timeSec").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0),
     };
 
-    let proj_dir = store::project_dir(&ctx.paths, &project_id)?;
+    let proj_dir = store::ensure_project_exists(&ctx.paths, &project_id)?;
     let uid = &Uuid::new_v4().simple().to_string()[..10];
     let out_png = proj_dir.join("assets").join(format!("frame_{uid}.png"));
     ffmpeg::capture_frame(&ctx.paths, &vid_abs, time_sec, &out_png).await?;
@@ -184,8 +195,10 @@ pub(super) async fn tool_capture_video_frame(ctx: &McpContext, args: &Value) -> 
 pub(super) async fn tool_extract_audio(ctx: &McpContext, args: &Value) -> AppResult<McpToolOutput> {
     let project_id = req_str(args, "projectId")?;
     let video_rel = req_str(args, "videoRelPath")?;
-    let vid_abs = ctx.paths.resolve_safe_rel_path(&video_rel)?;
-    let proj_dir = store::project_dir(&ctx.paths, &project_id)?;
+    let vid_abs = ctx
+        .paths
+        .resolve_safe_rel_path_in(&video_rel, &["projects/", "outputs/", "data/uploads/"])?;
+    let proj_dir = store::ensure_project_exists(&ctx.paths, &project_id)?;
     let uid = &Uuid::new_v4().simple().to_string()[..10];
     let out_wav = proj_dir.join("assets").join(format!("audio_{uid}.wav"));
     ffmpeg::extract_audio(&ctx.paths, &vid_abs, &out_wav).await?;
@@ -273,7 +286,9 @@ pub(super) async fn tool_detect_video_scenes(ctx: &McpContext, args: &Value) -> 
         .and_then(|v| v.as_f64())
         .unwrap_or(1.5)
         .clamp(0.3, 30.0);
-    let abs = ctx.paths.resolve_safe_rel_path(&rel)?;
+    let abs = ctx
+        .paths
+        .resolve_safe_rel_path_in(&rel, &["projects/", "outputs/", "data/uploads/"])?;
     if !abs.is_file() {
         return Err(AppError::msg("目标视频文件不存在"));
     }

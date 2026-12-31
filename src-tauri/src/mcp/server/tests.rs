@@ -241,7 +241,8 @@ async fn test_mcp_http_e2e_auth_handshake_tools_and_access_mode() {
     assert_eq!(patches_res["result"]["isError"], false);
     assert!(patches_res["result"]["structuredContent"]["modelPatches"].is_array());
 
-    let fake_src = paths.cache_dir.join("src_clip.mp4");
+    let fake_src = paths.uploads_dir().join("src_clip.mp4");
+    std::fs::create_dir_all(paths.uploads_dir()).unwrap();
     std::fs::write(&fake_src, b"fake_mp4").unwrap();
     let set_src: Value = client
         .post(&url)
@@ -568,6 +569,141 @@ async fn test_mcp_http_e2e_auth_handshake_tools_and_access_mode() {
         .await
         .unwrap();
     assert!(hist_res["result"]["contents"][0]["text"].is_string());
+
+    // 8. 验证安全加固：tela_get_config 不泄露 platoKey、非法路径被拒、reorder 保留未列分镜顺序
+    config.write().await.mcp.access_mode = "full".to_string();
+    config.write().await.plato_key = Some("sk_secret_plato_123".to_string());
+    let cfg_res: Value = client
+        .post(&url)
+        .header("Authorization", "Bearer mcp_test_secret_token_123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": { "name": "tela_get_config", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cfg_res["result"]["structuredContent"].get("platoKey").is_none());
+    assert_eq!(cfg_res["result"]["structuredContent"]["hasPlatoKey"], true);
+
+    // 非法 localPath（data/config.json）与越权 outZipPath 必须被拒绝
+    std::fs::write(&paths.config_path, "{}").unwrap();
+    let bad_import: Value = client
+        .post(&url)
+        .header("Authorization", "Bearer mcp_test_secret_token_123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 81,
+            "method": "tools/call",
+            "params": {
+                "name": "tela_director_manage_assets",
+                "arguments": {
+                    "projectId": project_id,
+                    "action": "add",
+                    "localPath": paths.config_path.to_string_lossy().to_string()
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_import["result"]["isError"], true);
+
+    let bad_export: Value = client
+        .post(&url)
+        .header("Authorization", "Bearer mcp_test_secret_token_123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": {
+                "name": "tela_director_export_pack",
+                "arguments": {
+                    "projectId": project_id,
+                    "outZipPath": paths.data_dir.join("overwrite.zip").to_string_lossy().to_string()
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_export["result"]["isError"], true);
+
+    // 部分 reorder 必须保持未列出分镜的原始顺序，而非按 ID 字典序重排
+    let replaced: Value = client
+        .post(&url)
+        .header("Authorization", "Bearer mcp_test_secret_token_123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 83,
+            "method": "tools/call",
+            "params": {
+                "name": "tela_director_arrange_shots",
+                "arguments": {
+                    "projectId": project_id,
+                    "action": "replace_all",
+                    "compact": false,
+                    "shots": [
+                        { "title": "镜A", "prompt": "p1" },
+                        { "title": "镜B", "prompt": "p2" },
+                        { "title": "镜C", "prompt": "p3" },
+                        { "title": "镜D", "prompt": "p4" }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shots_arr = replaced["result"]["structuredContent"]["shots"].as_array().unwrap();
+    let id_c = shots_arr[2]["id"].as_str().unwrap().to_string();
+    let id_a = shots_arr[0]["id"].as_str().unwrap().to_string();
+    let id_b = shots_arr[1]["id"].as_str().unwrap().to_string();
+    let id_d = shots_arr[3]["id"].as_str().unwrap().to_string();
+    let reordered: Value = client
+        .post(&url)
+        .header("Authorization", "Bearer mcp_test_secret_token_123")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 84,
+            "method": "tools/call",
+            "params": {
+                "name": "tela_director_arrange_shots",
+                "arguments": {
+                    "projectId": project_id,
+                    "action": "reorder",
+                    "compact": true,
+                    "orderShotIds": [id_c]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_order: Vec<&str> = reordered["result"]["structuredContent"]["shots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(new_order, vec![id_c.as_str(), id_a.as_str(), id_b.as_str(), id_d.as_str()]);
 
     let _ = tx.send(());
     let _ = server_task.await;

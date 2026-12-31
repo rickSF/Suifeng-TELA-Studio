@@ -15,6 +15,7 @@ import { MaskEditorModal } from '@/features/director/MaskEditorModal'
 import { DirectorAdvancedSheet } from '@/features/director/DirectorAdvancedSheet'
 import { ResizerHandle } from '@/components/studio/ResizerHandle'
 import { buildMediaUrl, isTauriRuntime, telaApi, uploadBrowserFiles } from '@/shared/lib/telaBridge'
+import { isProjectRelPathReferenced } from '@/shared/lib/directorHelpers'
 import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
 import { useStudioStore } from '@/stores/useStudioStore'
 
@@ -78,7 +79,10 @@ function loadDirectorLayoutPrefs(): DirectorLayoutPrefs {
 export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOpenChange }) => {
   const project = useStudioStore((s) => s.activeProject)
   const activeShotId = useStudioStore((s) => s.activeShotId)
-  const updateActiveShot = useStudioStore((s) => s.updateActiveShot)
+  const doctor = useStudioStore((s) => s.doctor)
+  const liveJobs = useStudioStore((s) => s.liveJobs)
+  const goHome = useStudioStore((s) => s.goHome)
+  const updateProject = useStudioStore((s) => s.updateProject)
   const importLocalPathsToAssets = useStudioStore((s) => s.importLocalPathsToAssets)
   const undo = useStudioStore((s) => s.undo)
   const redo = useStudioStore((s) => s.redo)
@@ -116,8 +120,14 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
 
   const [maskModalOpen, setMaskModalOpen] = useState(false)
   const [maskImageUrl, setMaskImageUrl] = useState('')
+  const [maskTargetShotId, setMaskTargetShotId] = useState<string | null>(null)
 
   const activeShot = project?.shots.find((s) => s.id === activeShotId) || project?.shots[0] || null
+  const maskTargetShot =
+    (maskTargetShotId ? project?.shots.find((s) => s.id === maskTargetShotId) : null) || activeShot
+  const anyJobRunning = Object.values(liveJobs).some(
+    (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
+  )
 
   const handlePlaybackChange = useCallback((next: DirectorPlaybackState) => {
     setPlayback((prev) => {
@@ -142,9 +152,11 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
   useEffect(() => {
     if (isTauriRuntime()) {
       let unlisten: (() => void) | undefined
+      let disposed = false
       try {
         void getCurrentWebview()
           .onDragDropEvent((event) => {
+            if (disposed) return
             if (event.payload.type === 'enter' || event.payload.type === 'over') {
               setDragHovering(true)
             } else if (event.payload.type === 'drop') {
@@ -157,13 +169,18 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
             }
           })
           .then((fn) => {
-            unlisten = fn
+            if (disposed) {
+              fn()
+            } else {
+              unlisten = fn
+            }
           })
           .catch(() => {})
       } catch {
         // ignore
       }
       return () => {
+        disposed = true
         unlisten?.()
       }
     }
@@ -228,21 +245,36 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
     }
   }, [importLocalPathsToAssets, pushToast])
 
-  // 全局工作台快捷键
+  // 全局工作台快捷键（弹窗打开时自动避让，防止 Ctrl+Enter / Ctrl+Z 穿透触发底层渲染或撤回）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const hasOpenDialog = Boolean(
+        advancedOpen ||
+          workshopOpen ||
+          maskModalOpen ||
+          document.querySelector('[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])')
+      )
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         void flushSave().then(() => pushToast('success', '项目已保存'))
         return
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        if (!activeShot) return
+        if (hasOpenDialog || !activeShot) return
         e.preventDefault()
+        if (anyJobRunning) {
+          pushToast('info', '当前已有渲染任务正在执行')
+          return
+        }
+        if (doctor && !doctor.inventory.videoReady) {
+          pushToast('error', '请先在「模型中心」安装或关联视频核心模型')
+          void goHome('models')
+          return
+        }
         void runShot(activeShot.id)
         return
       }
-      if ((e.ctrlKey || e.metaKey) && !isEditableElement(e.target)) {
+      if ((e.ctrlKey || e.metaKey) && !hasOpenDialog && !isEditableElement(e.target)) {
         const key = e.key.toLowerCase()
         if (key === 'z' && !e.shiftKey) {
           e.preventDefault()
@@ -258,7 +290,20 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeShot, flushSave, runShot, undo, redo, pushToast])
+  }, [
+    activeShot,
+    advancedOpen,
+    workshopOpen,
+    maskModalOpen,
+    anyJobRunning,
+    doctor,
+    goHome,
+    flushSave,
+    runShot,
+    undo,
+    redo,
+    pushToast
+  ])
 
   const handleResetLayout = () => {
     setShowAssetBin(true)
@@ -275,6 +320,7 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
 
   const handleOpenMaskEditor = (imageUrl: string) => {
     setMaskImageUrl(imageUrl)
+    setMaskTargetShotId(activeShot?.id ?? null)
     setMaskModalOpen(true)
   }
 
@@ -284,18 +330,34 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
     grow: number
     denoise: number
   }) => {
-    if (!project) return
-    const oldMask = activeShot?.maskRelPath
-    const relPath = await telaApi.saveShotMaskPng(project.id, payload.pngBytes)
-    updateActiveShot((s) => ({
-      ...s,
-      maskRelPath: relPath,
-      maskFeather: payload.feather,
-      maskGrow: payload.grow,
-      maskDenoise: payload.denoise
-    }))
-    if (oldMask) {
-      await telaApi.removeProjectFile(project.id, oldMask).catch(() => {})
+    const proj = useStudioStore.getState().activeProject
+    const targetId = maskTargetShotId || activeShot?.id
+    if (!proj || !targetId) return
+    const beforeShot = proj.shots.find((s) => s.id === targetId)
+    const oldMask = beforeShot?.maskRelPath
+    const relPath = await telaApi.saveShotMaskPng(proj.id, payload.pngBytes)
+    updateProject((p) => {
+      if (p.id !== proj.id) return p
+      return {
+        ...p,
+        shots: p.shots.map((s) =>
+          s.id === targetId
+            ? {
+                ...s,
+                maskRelPath: relPath,
+                maskFeather: payload.feather,
+                maskGrow: payload.grow,
+                maskDenoise: payload.denoise
+              }
+            : s
+        )
+      }
+    })
+    if (oldMask && oldMask !== relPath) {
+      const latest = useStudioStore.getState().activeProject
+      if (latest && latest.id === proj.id && !isProjectRelPathReferenced(latest, oldMask)) {
+        await telaApi.removeProjectFile(proj.id, oldMask).catch(() => {})
+      }
     }
     pushToast('success', '局部重绘蒙版已保存')
   }
@@ -396,11 +458,14 @@ export const DirectorStudioView: React.FC<Props> = ({ advancedOpen, onAdvancedOp
       <MaskEditorModal
         open={maskModalOpen}
         imageUrl={maskImageUrl}
-        existingMaskUrl={activeShot?.maskRelPath ? buildMediaUrl(activeShot.maskRelPath) : null}
-        initialFeather={activeShot?.maskFeather ?? 12}
-        initialGrow={activeShot?.maskGrow ?? 0}
-        initialDenoise={activeShot?.maskDenoise ?? 0.85}
-        onClose={() => setMaskModalOpen(false)}
+        existingMaskUrl={maskTargetShot?.maskRelPath ? buildMediaUrl(maskTargetShot.maskRelPath) : null}
+        initialFeather={maskTargetShot?.maskFeather ?? 12}
+        initialGrow={maskTargetShot?.maskGrow ?? 0}
+        initialDenoise={maskTargetShot?.maskDenoise ?? 0.85}
+        onClose={() => {
+          setMaskModalOpen(false)
+          setMaskTargetShotId(null)
+        }}
         onSave={handleSaveMask}
       />
     </div>

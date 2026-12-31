@@ -1,7 +1,16 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 #![recursion_limit = "256"]
 
+#[cfg(feature="desktop")]
+mod magi_drop;
 pub mod commands;
+pub mod compute;
+#[cfg(all(feature="desktop", windows))]
+mod catalog;
+#[cfg(all(feature="desktop",windows))]
+mod xgc;
+#[cfg(all(feature="desktop", windows))]
+mod chenyu;
 pub mod error;
 pub mod events;
 pub mod history;
@@ -57,7 +66,8 @@ pub fn run() {
             window.skip_taskbar = true;
         }
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .on_window_event(magi_drop::remember)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
@@ -100,7 +110,11 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        ;
+    macro_rules! handlers {
+        ($($extra:path,)*) => {tauri::generate_handler![magi_drop::take_magi_drop,
+            $($extra,)*
+            compute::compute_control,
             commands::get_bootstrap_info,
             commands::run_doctor,
             commands::get_config,
@@ -164,6 +178,8 @@ pub fn run() {
             commands::list_quick_outputs,
             commands::delete_quick_output,
             commands::stage_quick_input,
+            commands::import_local_refmod,
+            commands::run_creative_tool,
             commands::quick_run_video,
             commands::quick_run_image,
             commands::quick_upscale_video,
@@ -178,8 +194,12 @@ pub fn run() {
             commands::list_studio_media,
             commands::run_studio_media,
             commands::optimize_prompt,
-        ])
-        .build(context)
+        ]}; }
+    #[cfg(windows)]
+    let builder=builder.invoke_handler(handlers![xgc::xgc_control, chenyu::chenyu_control, catalog::cloud_catalog,]);
+    #[cfg(not(windows))]
+    let builder=builder.invoke_handler(handlers![]);
+    builder.build(context)
         .expect("error while building TELA Studio")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::Exit = event {

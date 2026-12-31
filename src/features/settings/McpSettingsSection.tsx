@@ -12,6 +12,14 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
 import { Switch } from '@/components/ui/primitives'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/controls'
 import { copyTextToClipboard, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
@@ -26,6 +34,7 @@ export const McpSettingsSection: React.FC = () => {
   const [portDraft, setPortDraft] = useState('39528')
   const [busy, setBusy] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [resetTokenConfirmOpen, setResetTokenConfirmOpen] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -139,6 +148,7 @@ export const McpSettingsSection: React.FC = () => {
     try {
       const res = await telaApi.mcpRegenerateToken()
       setStatus(res)
+      setResetTokenConfirmOpen(false)
       pushToast('success', '令牌已重置，旧令牌立即失效，请更新客户端配置')
     } catch (err) {
       pushToast('error', String(err))
@@ -208,7 +218,7 @@ export const McpSettingsSection: React.FC = () => {
             </div>
             <Select
               value={status?.accessMode || 'full'}
-              disabled={busy}
+              disabled={busy || !status}
               onValueChange={(v) => void handleChangeAccessMode(v as McpAccessMode)}
             >
               <SelectTrigger className="w-56">
@@ -247,9 +257,20 @@ export const McpSettingsSection: React.FC = () => {
                   value={portDraft}
                   inputMode="numeric"
                   onChange={(e) => setPortDraft(e.target.value.replace(/[^\d]/g, '').slice(0, 5))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && !busy && status) {
+                      e.preventDefault()
+                      void handleApplyPort()
+                    }
+                  }}
                   className="w-28 font-mono tabular-nums"
                 />
-                <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleApplyPort()}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy || !status || portDraft === String(status.port)}
+                  onClick={() => void handleApplyPort()}
+                >
                   应用
                 </Button>
               </div>
@@ -280,8 +301,8 @@ export const McpSettingsSection: React.FC = () => {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={busy}
-                onClick={() => void handleRegenerateToken()}
+                disabled={busy || !status}
+                onClick={() => setResetTokenConfirmOpen(true)}
               >
                 <IconRefresh />
                 重置令牌
@@ -305,6 +326,7 @@ export const McpSettingsSection: React.FC = () => {
                 <Button
                   variant="secondary"
                   size="sm"
+                  disabled={!status?.token}
                   onClick={() => handleCopy('http', httpConfigJson)}
                 >
                   {copiedKey === 'http' ? <IconCheck className="text-emerald-500" /> : <IconCopy />}
@@ -313,6 +335,7 @@ export const McpSettingsSection: React.FC = () => {
                 <Button
                   variant="secondary"
                   size="sm"
+                  disabled={!status?.token}
                   onClick={() => handleCopy('stdio', stdioBridgeCmd)}
                 >
                   {copiedKey === 'stdio' ? <IconCheck className="text-emerald-500" /> : <IconCopy />}
@@ -360,6 +383,39 @@ export const McpSettingsSection: React.FC = () => {
           )}
         </CardContent>
       </Card>
+
+      <Dialog
+        open={resetTokenConfirmOpen}
+        onOpenChange={(next) => {
+          if (!busy) setResetTokenConfirmOpen(next)
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>确认重置 MCP 访问令牌？</DialogTitle>
+            <DialogDescription>
+              重置后旧 Bearer Token 将立即失效，已接入的 Claude、Cursor 或 Codex 等外部客户端需同步更新配置。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="secondary"
+              disabled={busy}
+              onClick={() => setResetTokenConfirmOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={busy}
+              onClick={() => void handleRegenerateToken()}
+            >
+              <IconRefresh className={cn(busy && 'animate-spin')} />
+              {busy ? '重置中…' : '确认重置'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

@@ -1,33 +1,68 @@
 {
   "bundleFormat": 2,
   "bundleName": "随风TELA Studio整合包",
-  "releaseVersion": "V11",
+  "releaseVersion": "V13",
   "layout": "legacy-compatible",
   "components": {
     "telaEngine": {
-      "version": "0.6.1",
+      "version": "0.6.3",
       "upstream": "https://github.com/sfumato-ai/tela",
       "artifact": "bin/tela-engine.exe",
-      "shim": "bin/tela.exe"
+      "shim": "bin/tela.exe",
+      "sha256": "88f77cda9ea5dec953ad5dadc72af7ec80a03a3194513fcd47e555bdb9b9c226",
+      "cuda": "cu134"
     },
     "telaStudio": {
-      "version": "0.1.0",
-      "commit": "05e892a96d36e8b8429abbe8029b91339d5c7d65",
+      "version": "1.0.5",
+      "commit": "058c0a38adb38abb43d1e56e4c6dddd7697ab12d",
       "upstream": "https://github.com/SmartRick/TelaStudio",
       "artifact": "TelaStudio.exe",
-      "branch": "main",
-      "upstreamCommit": "5411a5a61df8652351270b677cbe41c6c2a999e5"
+      "branch": "release/v13",
+      "upstreamCommit": "5411a5a61df8652351270b677cbe41c6c2a999e5",
+      "sha256": "3ba6681651ab4eea5a656a67faaa5897961cdbda18cb0e42cac3e4e35ff29eba",
+      "localChanges": false,
+      "previousCandidate": "1f9a742",
+      "integratedUpstreamCommit": "187705c6263950cff8af3f957bdee3c1690baa3a"
     },
     "telaDesktop": {
-      "version": "0.20.0",
+      "version": "0.20.1",
       "upstream": "https://github.com/mailzwj/TelaDesktop",
       "role": "reference-only"
     }
   },
   "customLayer": {
-    "version": "1.3.1-dev",
+    "version": "1.0.5",
     "config": "kit-config.json",
-    "notes": "Windows 本机验收。H3 视频优化与 MV 分开参考人物外观、场景和动作，优先使用用户的场景与动作描述。未打包。",
-    "audioRuntime": "tools/audio/0.9.9/audiocpp_cli.exe"
-  }
+    "notes": "默认标准质量 25 fps、16 步 Spark。快速预览 12.5 fps、8 步 DMD2。",
+    "audioRuntime": "tools/audio/0.9.9/audiocpp_cli.exe",
+    "cloudBuild": "v1.0.2",
+    "modelSet": "4fb34f180ccdfbf4f3ab5d59c94fc7eaaebe900f0753b38c6738c174681b1134",
+    "breezeModelSet": "0fe639ba640ae1197a5f8d567812614ce829e48ccd379d7e288332124f4eae4a",
+    "promptSkill": "magi2-prompt-optimizer@1.0.0"
+  },
+  "stage": "release",
+  "cloudRelease": {
+    "release": "1.0.2",
+    "xgc": {
+      "publicId": "2a0a3db9-bbb0-4aaf-9414-8ad1990f399b",
+      "catalogSerial": 9
+    },
+    "chenyu": {
+      "title": "随风TELA-Studio",
+      "podUuid": null,
+      "podTag": null
+    },
+    "deploymentEnabled": true,
+    "artifacts": {
+      "xgc": {
+        "sha256": "8c20de439ca9a17a4a865fb8e6105dd01de395545401712010f990610be20be2",
+        "webManifest": "6c3472f6d48a3427001caf3cec3cc11e093e7c53b133dc69354576f88fc988da"
+      },
+      "chenyu": {
+        "sha256": "92aa687f08c17b9990c44ef7b0fe9caa5dcbacba742651a04d2da3d8f70192e2",
+        "webManifest": "d543a04d7f39704def9fe89c17659fa92d85e3d43c776a576252ac3a1c194559"
+      }
+    }
+  },
+  "displayVersion": "V13"
 }

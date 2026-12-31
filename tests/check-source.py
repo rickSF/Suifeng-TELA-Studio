@@ -2,6 +2,7 @@
 from pathlib import Path
 from urllib.parse import urlparse
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -32,6 +33,31 @@ def check(root, verify_history):
     legacy = components["telaDesktop"]
     require(legacy["role"] == "reference-only" and "artifact" not in legacy, "legacy GUI")
     base = components["telaStudio"]
+    # This is an acceptance gate for a recorded build, not a pre-build generator.
+    version = json.loads(read("package.json"))["version"]
+    require(manifest["displayVersion"] == "V12" and
+            version == manifest["releaseVersion"] == base["version"] ==
+            manifest["customLayer"]["version"] == manifest["cloudRelease"]["release"] ==
+            json.loads(read("src-tauri/tauri.conf.json"))["version"], "three-platform version")
+    require(manifest["customLayer"]["cloudBuild"] == "v" + version, "cloud build ID")
+    require(hashlib.sha256((root / "configs/cloud-models.json").read_bytes()).hexdigest() ==
+            manifest["customLayer"]["modelSet"], "model manifest SHA-256")
+    if (root / "configs/breeze-model.json").is_file() or "breezeModelSet" in manifest["customLayer"]:
+        require(hashlib.sha256((root / "configs/breeze-model.json").read_bytes()).hexdigest() ==
+                manifest["customLayer"].get("breezeModelSet"), "Breeze manifest SHA-256")
+    artifacts = manifest["cloudRelease"]["artifacts"]
+    require(set(artifacts) == {"xgc", "chenyu"} and
+            artifacts["xgc"]["sha256"] != artifacts["chenyu"]["sha256"], "platform separation")
+    require(all(re.fullmatch("[0-9a-f]{64}", value) for value in
+                [base["sha256"]] + [entry[field] for entry in artifacts.values()
+                                    for field in ("sha256", "webManifest")]), "build digests")
+    if verify_history:
+        require(git("rev-parse", "refs/tags/v" + version + "^{}").strip() == base["commit"],
+                "tag must identify the tested application commit")
+        require(not git("diff", "--name-only", base["commit"], "HEAD", "--",
+                        "src", "src-tauri", "packages", "package.json",
+                        "cloud/xgc", "cloud/chenyu", "cloud/web", "tools/breeze",
+                        "configs/cloud-models.json", "configs/breeze-model.json"), "application drift from tag")
     for ref in (base["upstreamCommit"], base["commit"]):
         require(re.fullmatch("[0-9a-f]{40}", ref), "invalid Studio revision")
     if verify_history:

@@ -23,15 +23,30 @@ function appendCompatParam(url: string): string {
   return `${url}&compat=1`
 }
 
-function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+function isInteractiveKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
   const tag = target.tagName
-  if (tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true
-  if (tag === 'INPUT') {
-    const type = (target as HTMLInputElement).type?.toLowerCase()
-    return type !== 'range' && type !== 'button' && type !== 'checkbox'
-  }
-  return false
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return true
+  return Boolean(
+    target.closest(
+      'button, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="switch"], [role="checkbox"], [role="menuitem"], [role="option"]'
+    )
+  )
+}
+
+function isBlockedByModal(container: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false
+  const dialogs = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      '[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])'
+    )
+  )
+  if (dialogs.length === 0) return false
+  if (!container) return true
+  const ownDialog = container.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]')
+  if (!ownDialog) return true
+  return dialogs[dialogs.length - 1] !== ownDialog
 }
 
 function clampPan(
@@ -223,12 +238,13 @@ export const MediaZoomViewer: React.FC<MediaZoomViewerProps> = ({
     [seekTo]
   )
 
-  // 全局空格键播放/暂停 & 左右方向键逐帧步进
+  // 全局空格键播放/暂停 & 左右方向键逐帧步进（避开上层模态框与可交互控件）
   useEffect(() => {
     if (kind !== 'video') return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (isEditableKeyboardTarget(e.target)) return
+      if (isBlockedByModal(stageRef.current)) return
+      if (isInteractiveKeyboardTarget(e.target)) return
       if (e.code === 'Space' || e.key === ' ') {
         if (e.repeat) return
         e.preventDefault()

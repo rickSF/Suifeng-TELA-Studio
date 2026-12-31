@@ -68,7 +68,9 @@ pub async fn export_project_movie(
             if let Ok(abs) = paths.resolve_safe_rel_path(&take.rel_path) {
                 if abs.is_file() {
                     if let (Some(tw), Some(th)) = (take.width, take.height) {
-                        if tw * th > max_native_w * max_native_h {
+                        if (tw as u64) * (th as u64)
+                            > (max_native_w as u64) * (max_native_h as u64)
+                        {
                             max_native_w = tw;
                             max_native_h = th;
                         }
@@ -121,26 +123,19 @@ pub async fn export_project_movie(
     let (stitch_w, stitch_h) = if requested_upscaler.is_some() {
         native_dims
     } else {
-        match effective_scale_mode.as_str() {
-            "canvas" => (base_w, base_h),
-            "2x" | "upscale" => ((native_dims.0 * 2).min(3840), (native_dims.1 * 2).min(2160)),
-            "1080p" => {
-                let ratio = base_w as f64 / base_h.max(1) as f64;
-                if ratio >= 1.0 {
-                    (((1080.0 * ratio).round() as u32 / 2) * 2, 1080)
-                } else {
-                    (1080, ((1080.0 / ratio).round() as u32 / 2) * 2)
-                }
-            }
-            _ => native_dims,
-        }
+        compute_export_dimensions(native_dims, (base_w, base_h), &effective_scale_mode)
     };
 
     let target = match out_path
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.starts_with("__web_auto__"))
     {
-        Some(p) => PathBuf::from(p),
+        Some(p) => {
+            if p.starts_with('-') {
+                return Err(AppError::msg("导出路径不能以 '-' 开头"));
+            }
+            PathBuf::from(p)
+        }
         None => {
             let safe_title: String = project
                 .title
@@ -358,4 +353,72 @@ pub async fn export_project_movie(
         mixed_audio_clip_count: extra_audio_clips.len(),
         upscaler: applied_upscaler,
     })
+}
+
+/// 根据源原生尺寸、画布基准尺寸和导出缩放档位计算等比偶像素输出分辨率（正确区分横屏与竖屏 4K 上限）
+pub fn compute_export_dimensions(
+    native_dims: (u32, u32),
+    base_dims: (u32, u32),
+    scale_mode: &str,
+) -> (u32, u32) {
+    let (base_w, base_h) = base_dims;
+    match scale_mode {
+        "canvas" => (base_w, base_h),
+        "2x" | "upscale" => {
+            let w = native_dims.0.max(2) as f64;
+            let h = native_dims.1.max(2) as f64;
+            let (max_w, max_h) = if w >= h {
+                (3840.0, 2160.0)
+            } else {
+                (2160.0, 3840.0)
+            };
+            let factor = 2.0f64.min(max_w / w).min(max_h / h);
+            let out_w = ((((w * factor).round() as u32) / 2) * 2).max(256);
+            let out_h = ((((h * factor).round() as u32) / 2) * 2).max(256);
+            (out_w, out_h)
+        }
+        "1080p" => {
+            let ratio = base_w as f64 / base_h.max(1) as f64;
+            if ratio >= 1.0 {
+                ((((1080.0 * ratio).round() as u32) / 2) * 2, 1080)
+            } else {
+                (1080, (((1080.0 / ratio).round() as u32) / 2) * 2)
+            }
+        }
+        _ => native_dims,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_export_dimensions_preserves_portrait_2x_aspect_ratio() {
+        // 竖屏 9:16 1080x1920 -> 2x 应保持 9:16 输出 2160x3840，而不是截成 2160x2160
+        assert_eq!(
+            compute_export_dimensions((1080, 1920), (1080, 1920), "2x"),
+            (2160, 3840)
+        );
+        // 竖屏 720x1280 -> 2x 应输出 1440x2560
+        assert_eq!(
+            compute_export_dimensions((720, 1280), (720, 1280), "2x"),
+            (1440, 2560)
+        );
+        // 超高竖屏 1440x2560 -> 统一缩放因子 1.5 -> 2160x3840，比例无畸变
+        assert_eq!(
+            compute_export_dimensions((1440, 2560), (1440, 2560), "2x"),
+            (2160, 3840)
+        );
+        // 横屏 1920x1080 -> 2x -> 3840x2160
+        assert_eq!(
+            compute_export_dimensions((1920, 1080), (1920, 1080), "2x"),
+            (3840, 2160)
+        );
+        // 正方形 1536x1536 -> 等比缩放至 2160x2160
+        assert_eq!(
+            compute_export_dimensions((1536, 1536), (1536, 1536), "2x"),
+            (2160, 2160)
+        );
+    }
 }

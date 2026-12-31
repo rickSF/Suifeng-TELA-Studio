@@ -89,19 +89,34 @@ function samplePeakAt(arr: Float32Array | number[], pos: number): number {
   return v0 + (v1 - v0) * frac
 }
 
+const darkModeListeners = new Set<(dark: boolean) => void>()
+let darkModeObserver: MutationObserver | null = null
+
+function subscribeDarkMode(cb: (dark: boolean) => void): () => void {
+  if (typeof document === 'undefined') return () => {}
+  darkModeListeners.add(cb)
+  if (!darkModeObserver) {
+    const el = document.documentElement
+    darkModeObserver = new MutationObserver(() => {
+      const next = el.classList.contains('dark')
+      darkModeListeners.forEach((fn) => fn(next))
+    })
+    darkModeObserver.observe(el, { attributes: true, attributeFilter: ['class'] })
+  }
+  return () => {
+    darkModeListeners.delete(cb)
+    if (darkModeListeners.size === 0 && darkModeObserver) {
+      darkModeObserver.disconnect()
+      darkModeObserver = null
+    }
+  }
+}
+
 function useIsDarkMode(): boolean {
   const [dark, setDark] = useState(() =>
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true
   )
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    const el = document.documentElement
-    const obs = new MutationObserver(() => {
-      setDark(el.classList.contains('dark'))
-    })
-    obs.observe(el, { attributes: true, attributeFilter: ['class'] })
-    return () => obs.disconnect()
-  }, [])
+  useEffect(() => subscribeDarkMode(setDark), [])
   return dark
 }
 
@@ -138,10 +153,18 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
 
   const waveBoxRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const [waveSize, setWaveSize] = useState<{ w: number; h: number }>({
     w: Math.max(18, Math.round(widthPx)),
     h: 34
   })
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
 
   const isDark = useIsDarkMode()
   const rawPeaks = useAudioWaveformPeaks(mediaUrl, clip.peaks?.length ? clip.peaks : undefined)
@@ -353,10 +376,16 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
     }
     const onUp = () => {
       setDragState(null)
+      cleanup()
+    }
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null
     }
+    dragCleanupRef.current?.()
+    dragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -396,10 +425,16 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
     const onMove = (ev: PointerEvent) => update(ev.clientX)
     const onUp = () => {
       setDragState(null)
+      cleanup()
+    }
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null
     }
+    dragCleanupRef.current?.()
+    dragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -684,7 +719,21 @@ export const AudioClipCard: React.FC<AudioClipCardProps> = React.memo(({
                                 0.2,
                                 Math.min(maxDur, Number(e.target.value) || clip.durationSec)
                               )
-                              onPatch({ durationSec: Number(v.toFixed(2)) })
+                              const nextDur = Number(v.toFixed(2))
+                              const nextFadeIn = Math.min(clip.fadeInSec || 0, nextDur)
+                              const nextFadeOut = Math.min(
+                                clip.fadeOutSec || 0,
+                                Math.max(0, nextDur - nextFadeIn)
+                              )
+                              onPatch({
+                                durationSec: nextDur,
+                                ...(Math.abs(nextFadeIn - (clip.fadeInSec || 0)) > 0.005
+                                  ? { fadeInSec: Number(nextFadeIn.toFixed(2)) }
+                                  : {}),
+                                ...(Math.abs(nextFadeOut - (clip.fadeOutSec || 0)) > 0.005
+                                  ? { fadeOutSec: Number(nextFadeOut.toFixed(2)) }
+                                  : {})
+                              })
                             }}
                             className="h-7.5 tabular-nums text-xs"
                           />

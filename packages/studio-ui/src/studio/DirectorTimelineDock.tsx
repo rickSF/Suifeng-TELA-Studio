@@ -70,6 +70,7 @@ import { TimelineScriptDialog } from './TimelineScriptDialog'
 import { AudioClipCard } from './AudioClipCard'
 import { useTimelineNavigation } from './useTimelineNavigation'
 import type { PlayheadBus } from './playheadBus'
+import { snapMinimaxFrames } from '../lib/directorShared'
 import type { SharedAudioClip, SharedAudioTrack, SharedAudioTrackRole } from '../types/shared'
 import { cn } from '../lib/utils'
 
@@ -234,13 +235,6 @@ function formatTimecode(sec: number, fps = 24): string {
   const whole = Math.floor(rem)
   const frames = Math.min(Math.max(0, fps - 1), Math.floor((rem - whole) * fps))
   return `${String(mins).padStart(2, '0')}:${String(whole).padStart(2, '0')}.${String(frames).padStart(2, '0')}`
-}
-
-function snapMinimaxFrames(durationSec: number, fps = 24): number {
-  const rate = Math.max(1, Number(fps) || 24)
-  const n = Math.max(5, Math.round(Math.max(0.5, durationSec) * rate))
-  const rem = (5 + 17 - (n % 17)) % 17
-  return Math.min(515, n + rem)
 }
 
 function getRoleBadgeStyle(role: SharedAudioTrackRole) {
@@ -450,6 +444,14 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   const v1LaneRef = useRef<HTMLDivElement | null>(null)
   const audioLaneRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const suppressShotClickRef = useRef(false)
+  const activeDragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.()
+      activeDragCleanupRef.current = null
+    }
+  }, [])
 
   const initialSec =
     playheadBus
@@ -541,11 +543,15 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   const totalVideoSec = useMemo(() => {
     let accSec = 0
     shots.forEach((s) => {
+      const isExpandingLeft =
+        trimmingShot?.shotId === s.id &&
+        trimmingShot.edge === 'left' &&
+        trimmingShot.visibleDur > trimmingShot.origVisibleDur
       const durSec =
         resizingDur?.shotId === s.id
           ? resizingDur.dur
-          : trimmingShot?.shotId === s.id && trimmingShot.edge === 'right'
-            ? trimmingShot.visibleDur
+          : (trimmingShot?.shotId === s.id && trimmingShot.edge === 'right') || isExpandingLeft
+            ? trimmingShot!.visibleDur
             : Math.max(0.2, Number(s.durationSec) || 5)
       accSec += durSec
     })
@@ -571,6 +577,10 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
   }, [audioTracks, dragAudioPreview])
 
   const contentEndSec = Math.max(totalVideoSec, audioMaxEndSec, 0.5)
+  const effectiveRulerEndSec =
+    playback.mode === 'source'
+      ? Math.max(0.5, playback.totalSec || contentEndSec)
+      : contentEndSec
 
   const getLivePlayheadSec = useCallback(() => livePlayheadSecRef.current, [])
   const getLiveScrollLeft = useCallback(() => scrollRef.current?.scrollLeft ?? 0, [])
@@ -826,14 +836,23 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
         updateFromClientX(ev.clientX)
       }
       const onUp = () => {
+        cleanup()
+        onScrubEnd?.()
+      }
+      const cleanup = () => {
         isScrubbingRef.current = false
-        if (edgeRafId) cancelAnimationFrame(edgeRafId)
+        if (edgeRafId) {
+          cancelAnimationFrame(edgeRafId)
+          edgeRafId = 0
+        }
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
-        onScrubEnd?.()
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
       }
 
+      activeDragCleanupRef.current?.()
+      activeDragCleanupRef.current = cleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -853,12 +872,16 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     }> = []
     let accSec = 0
     shots.forEach((s, index) => {
-      // 拖右边缘时实时波纹更新右侧片段位置；拖左边缘时保持槽位锚定，待松手后一次性波纹对齐
+      // 拖右边缘或向左外扩恢复已裁开头时实时波纹更新右侧片段位置（绝不压盖上一镜）；向内裁左边缘时保持槽位锚定并展示可拉回虚线区
+      const isExpandingLeft =
+        trimmingShot?.shotId === s.id &&
+        trimmingShot.edge === 'left' &&
+        trimmingShot.visibleDur > trimmingShot.origVisibleDur
       const durSec =
         resizingDur?.shotId === s.id
           ? resizingDur.dur
-          : trimmingShot?.shotId === s.id && trimmingShot.edge === 'right'
-            ? trimmingShot.visibleDur
+          : (trimmingShot?.shotId === s.id && trimmingShot.edge === 'right') || isExpandingLeft
+            ? trimmingShot!.visibleDur
             : Math.max(0.2, Number(s.durationSec) || 5)
       items.push({
         shot: s,
@@ -875,9 +898,9 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
 
   const timelineLaneWidthPx = useMemo(() => {
     const padSec = Math.max(8, 260 / Math.max(1, pxPerSec))
-    const contentPx = Math.ceil((contentEndSec + padSec) * pxPerSec)
+    const contentPx = Math.ceil((effectiveRulerEndSec + padSec) * pxPerSec)
     return Math.max(containerWidth, contentPx)
-  }, [contentEndSec, pxPerSec, containerWidth])
+  }, [effectiveRulerEndSec, pxPerSec, containerWidth])
 
   // 磁性吸附锚点集合
   const getSnapTargets = useCallback(
@@ -975,6 +998,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableOrPopupTarget(e.target)) return
+      if (document.querySelector('[role="dialog"]:not([data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])')) return
       const key = e.key.toLowerCase()
       const mod = e.ctrlKey || e.metaKey
 
@@ -1084,7 +1108,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
       if (e.key === 'End') {
         e.preventDefault()
-        const endSec = Math.max(0, contentEndSec - 0.04)
+        const endSec = Math.max(0, effectiveRulerEndSec - 0.04)
         livePlayheadSecRef.current = endSec
         syncPlayheadTransform(endSec)
         onSeekGlobal(endSec, false)
@@ -1147,7 +1171,7 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     viewMode,
     shots,
     activeShotId,
-    contentEndSec,
+    effectiveRulerEndSec,
     selectedAudio,
     handleSmartRazor,
     handleSmartDelete,
@@ -1193,17 +1217,27 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
-    const onUp = () => {
-      if (rafId) cancelAnimationFrame(rafId)
+    const cleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
       setResizingDur(null)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
+    }
+
+    const onUp = () => {
+      cleanup()
       if (Math.abs(latestDur - startDur) >= 0.05) {
         onResizeShotDuration(shot.id, latestDur)
       }
     }
 
+    activeDragCleanupRef.current?.()
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -1253,14 +1287,18 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       if (edge === 'left') {
         const maxTrimStart = Math.max(0, sourceDur - origTrimEnd - minVisible)
         let rawTrimStart = Math.max(0, Math.min(maxTrimStart, origTrimStart + deltaSec))
-        if (!ev.altKey) {
+        // 仅在向内裁剪（rawTrimStart >= origTrimStart）时吸附时间轴锚点；
+        // 向外恢复开头时 visualLeftSec 位于槽位左侧（首镜为负值），跳过吸附以免被 0 秒钳制锁死
+        if (!ev.altKey && rawTrimStart >= origTrimStart) {
           const visualLeftSec = segStartSec + (rawTrimStart - origTrimStart)
-          const snapped = snapTimeSec(visualLeftSec)
-          if (snapped.snappedTo !== null) {
-            const candidate = origTrimStart + (snapped.sec - segStartSec)
-            if (candidate >= 0 && candidate <= maxTrimStart) {
-              rawTrimStart = candidate
-              snappedTo = snapped.snappedTo
+          if (visualLeftSec >= 0) {
+            const snapped = snapTimeSec(visualLeftSec)
+            if (snapped.snappedTo !== null) {
+              const candidate = origTrimStart + (snapped.sec - segStartSec)
+              if (candidate >= 0 && candidate <= maxTrimStart) {
+                rawTrimStart = candidate
+                snappedTo = snapped.snappedTo
+              }
             }
           }
         }
@@ -1303,13 +1341,21 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
-    const onUp = () => {
-      if (rafId) cancelAnimationFrame(rafId)
+    const cleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
       setSnapGuideSec(null)
       setTrimmingShot(null)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
+    }
+
+    const onUp = () => {
+      cleanup()
       if (
         Math.abs(latest.trimStartSec - origTrimStart) >= 0.01 ||
         Math.abs(latest.trimEndSec - origTrimEnd) >= 0.01
@@ -1318,6 +1364,8 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
+    activeDragCleanupRef.current?.()
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -1421,13 +1469,20 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
     }
 
     const cleanup = () => {
-      if (rafId) cancelAnimationFrame(rafId)
-      if (edgeRafId) cancelAnimationFrame(edgeRafId)
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      if (edgeRafId) {
+        cancelAnimationFrame(edgeRafId)
+        edgeRafId = 0
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onCancel)
       window.removeEventListener('keydown', onKeyDown)
       setDraggingClip(null)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
     }
 
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -1476,6 +1531,8 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
+    activeDragCleanupRef.current?.()
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onCancel)
@@ -1551,13 +1608,21 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
-    const onUp = () => {
-      if (rafId) cancelAnimationFrame(rafId)
+    const cleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
       setSnapGuideSec(null)
       setDragAudioPreview(null)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
+    }
+
+    const onUp = () => {
+      cleanup()
       if (!moved) return
       const movedTrack = latest.targetTrackId !== trackId
       const movedTime = Math.abs(latest.startSec - origStart) >= 0.01
@@ -1568,6 +1633,8 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
+    activeDragCleanupRef.current?.()
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -1635,13 +1702,21 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       }
     }
 
-    const onUp = () => {
-      if (rafId) cancelAnimationFrame(rafId)
+    const cleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
       setSnapGuideSec(null)
       setDragAudioPreview(null)
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null
+    }
+
+    const onUp = () => {
+      cleanup()
       const nextFadeIn = Math.min(clip.fadeInSec || 0, latest.durationSec)
       const nextFadeOut = Math.min(clip.fadeOutSec || 0, Math.max(0, latest.durationSec - nextFadeIn))
       onPatchAudioClip(trackId, clip.id, {
@@ -1657,6 +1732,8 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
       })
     }
 
+    activeDragCleanupRef.current?.()
+    activeDragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onUp)
@@ -2372,7 +2449,8 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                         playheadSec={0}
                         showPlayhead={false}
                         getScrollLeft={getLiveScrollLeft}
-                        contentEndSec={contentEndSec}
+                        scrollContainerRef={scrollRef}
+                        contentEndSec={effectiveRulerEndSec}
                         onScrubStart={() => {
                           stopPanAnim()
                           isScrubbingRef.current = true
@@ -2575,10 +2653,12 @@ export const SharedDirectorTimelineDock: React.FC<SharedDirectorTimelineDockProp
                           ? trimmingShot.sourceDur
                           : Number(shot.sourceDurationSec) || durSec
                         const isLeftTrimDrag = isTrimmingThis && trimmingShot.edge === 'left'
-                        const visualLeftPx = isLeftTrimDrag
+                        const isInwardLeftTrim =
+                          isLeftTrimDrag && trimmingShot.visibleDur < trimmingShot.origVisibleDur
+                        const visualLeftPx = isInwardLeftTrim
                           ? leftPx + (trimmingShot.origVisibleDur - trimmingShot.visibleDur) * pxPerSec
                           : leftPx
-                        const visualWidthPx = isLeftTrimDrag
+                        const visualWidthPx = isInwardLeftTrim
                           ? Math.max(16, trimmingShot.visibleDur * pxPerSec)
                           : widthPx
                         const canTrimTake = Boolean(shot.hasTake && onTrimShot)

@@ -5,7 +5,7 @@
 //! - `image`: 静帧文生图、参考编辑、一键二次采样精修与两轮串联细化
 
 mod image;
-mod store;
+pub(crate) mod store;
 mod upscale;
 mod video;
 
@@ -56,6 +56,10 @@ pub const MAX_QUICK_REF_AUDIOS: usize = 16;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickVideoRequest {
+    #[serde(default)]
+    pub refmod_id: Option<String>,
+    #[serde(default)]
+    pub refmod_strength: Option<f64>,
     pub prompt: String,
     pub aspect_ratio: String,
     pub duration_sec: f64,

@@ -59,17 +59,18 @@ export const CreateProjectDialog: React.FC<Props> = ({ open, onOpenChange, initi
   }
 
   const handleCreate = async () => {
+    if (creating) return
     setCreating(true)
     try {
-      await createProject(title.trim() || '未命名影片', template, aspectRatio)
-      onOpenChange(false)
+      const ok = await createProject(title.trim() || '未命名影片', template, aspectRatio)
+      if (ok) onOpenChange(false)
     } finally {
       setCreating(false)
     }
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => !creating && onOpenChange(next)}>
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>新建创作项目</DialogTitle>
@@ -154,7 +155,7 @@ export const CreateProjectDialog: React.FC<Props> = ({ open, onOpenChange, initi
         </div>
 
         <DialogFooter>
-          <Button variant="secondary" size="default" onClick={() => onOpenChange(false)}>
+          <Button variant="secondary" size="default" disabled={creating} onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button size="default" disabled={creating} onClick={() => void handleCreate()}>

@@ -1,7 +1,6 @@
 //! MCP 导演台项目 CRUD、共享资产池管理与分镜编排工具
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::HashSet;
 
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -16,6 +15,48 @@ use crate::mcp::tools::{McpContext, McpToolOutput};
 use crate::media::ffmpeg;
 use crate::project::store;
 use crate::project::types::{DirectorAsset, DirectorProject, DirectorShot, DirectorSourceClip};
+
+fn collect_project_rel_paths(proj: &DirectorProject) -> HashSet<String> {
+    let mut cloned = proj.clone();
+    let mut set = HashSet::new();
+    store::visit_project_rel_paths_mut(&mut cloned, |p| {
+        let norm = p.trim().replace('\\', "/");
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    });
+    set
+}
+
+fn cleanup_unreferenced_shot_files(
+    ctx: &McpContext,
+    project_id: &str,
+    removed_shots: &[DirectorShot],
+    remaining_proj: &DirectorProject,
+) {
+    let remaining_refs = collect_project_rel_paths(remaining_proj);
+    let slice_prefix = format!("projects/{project_id}/takes/src_");
+    for shot in removed_shots {
+        for take in &shot.takes {
+            let rel = take.rel_path.trim().replace('\\', "/");
+            if !rel.is_empty() && !remaining_refs.contains(&rel) {
+                store::remove_project_rel_file(&ctx.paths, project_id, &rel);
+            }
+            if let Some(th) = take.thumb_rel_path.as_deref() {
+                let norm = th.trim().replace('\\', "/");
+                if !norm.is_empty() && !remaining_refs.contains(&norm) {
+                    store::remove_project_rel_file(&ctx.paths, project_id, &norm);
+                }
+            }
+            if let Some(src) = take.source_rel_path.as_deref() {
+                let norm = src.trim().replace('\\', "/");
+                if norm.starts_with(&slice_prefix) && !remaining_refs.contains(&norm) {
+                    store::remove_project_rel_file(&ctx.paths, project_id, &norm);
+                }
+            }
+        }
+    }
+}
 
 pub(super) async fn tool_director_list_projects(ctx: &McpContext) -> AppResult<McpToolOutput> {
     let items = store::list_projects(&ctx.paths)?;
@@ -308,23 +349,27 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                 ctx.paths.cleanup_uploaded_temp_file(&downloaded);
                 res?
             } else if let Some(lp) = opt_str(args, "localPath") {
-                let p = PathBuf::from(&lp);
+                let p = ctx.paths.resolve_server_input_path(&lp)?;
                 let res = store::import_file_into_project(&ctx.paths, &project_id, &p, "assets");
                 ctx.paths.cleanup_uploaded_temp_file(&p);
                 res?
             } else if let Some(rp) = opt_str(args, "relPath") {
-                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                let abs = ctx.paths.resolve_safe_rel_path_in(
+                    &rp,
+                    &["projects/", "outputs/", "data/uploads/"],
+                )?;
                 if !abs.is_file() {
                     return Err(AppError::msg(format!("文件不存在: {rp}")));
                 }
+                let norm = rp.trim().replace('\\', "/");
                 let prefix = format!("projects/{project_id}/");
-                if rp.starts_with(&prefix) {
+                if norm.starts_with(&prefix) {
                     let name = abs
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("asset")
                         .to_string();
-                    (rp, name)
+                    (norm, name)
                 } else {
                     store::import_file_into_project(&ctx.paths, &project_id, &abs, "assets")?
                 }
@@ -437,6 +482,17 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                 })
                 .ok_or_else(|| AppError::msg("未找到目标资产"))?;
             let removed = list.remove(pos);
+            let remaining_refs = collect_project_rel_paths(&proj);
+            let rel_norm = removed.rel_path.trim().replace('\\', "/");
+            if !rel_norm.is_empty() && !remaining_refs.contains(&rel_norm) {
+                store::remove_project_rel_file(&ctx.paths, &project_id, &rel_norm);
+            }
+            if let Some(th) = removed.thumb_rel_path.as_deref() {
+                let th_norm = th.trim().replace('\\', "/");
+                if !th_norm.is_empty() && !remaining_refs.contains(&th_norm) {
+                    store::remove_project_rel_file(&ctx.paths, &project_id, &th_norm);
+                }
+            }
             let saved = store::save_project(&ctx.paths, proj)?;
             ctx.emit_projects_changed(Some(&saved.id));
             Ok(McpToolOutput::json(json!({
@@ -460,23 +516,27 @@ pub(super) async fn tool_director_manage_assets(ctx: &McpContext, args: &Value) 
                 ctx.paths.cleanup_uploaded_temp_file(&downloaded);
                 res?
             } else if let Some(lp) = opt_str(args, "localPath") {
-                let p = PathBuf::from(&lp);
+                let p = ctx.paths.resolve_server_input_path(&lp)?;
                 let res = store::import_file_into_project(&ctx.paths, &project_id, &p, "assets");
                 ctx.paths.cleanup_uploaded_temp_file(&p);
                 res?
             } else if let Some(rp) = opt_str(args, "relPath") {
-                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                let abs = ctx.paths.resolve_safe_rel_path_in(
+                    &rp,
+                    &["projects/", "outputs/", "data/uploads/"],
+                )?;
                 if !abs.is_file() {
                     return Err(AppError::msg(format!("源视频文件不存在: {rp}")));
                 }
+                let norm = rp.trim().replace('\\', "/");
                 let prefix = format!("projects/{project_id}/");
-                if rp.starts_with(&prefix) {
+                if norm.starts_with(&prefix) {
                     let name = abs
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("source.mp4")
                         .to_string();
-                    (rp, name)
+                    (norm, name)
                 } else {
                     store::import_file_into_project(&ctx.paths, &project_id, &abs, "assets")?
                 }
@@ -562,29 +622,25 @@ pub(super) async fn tool_director_arrange_shots(ctx: &McpContext, args: &Value) 
                 return Err(AppError::msg("至少需保留 1 个分镜"));
             }
             let idx = locate_shot_index(&proj, args)?;
-            proj.shots.remove(idx);
+            let removed = proj.shots.remove(idx);
+            cleanup_unreferenced_shot_files(ctx, &project_id, &[removed], &proj);
         }
         "reorder" => {
             let ids = args
                 .get("orderShotIds")
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| AppError::msg("reorder 缺少 orderShotIds 数组"))?;
-            let mut by_id: BTreeMap<String, DirectorShot> = proj
-                .shots
-                .drain(..)
-                .map(|s| (s.id.clone(), s))
-                .collect();
-            let mut reordered = Vec::new();
+            let mut remaining = std::mem::take(&mut proj.shots);
+            let mut reordered = Vec::with_capacity(remaining.len());
             for v in ids {
                 if let Some(id) = v.as_str() {
-                    if let Some(s) = by_id.remove(id) {
-                        reordered.push(s);
+                    if let Some(pos) = remaining.iter().position(|s| s.id == id) {
+                        reordered.push(remaining.remove(pos));
                     }
                 }
             }
-            for (_, rest) in by_id {
-                reordered.push(rest);
-            }
+            // 未在 orderShotIds 中列出的分镜严格保留原有时间轴相对顺序
+            reordered.extend(remaining);
             proj.shots = reordered;
         }
         "replace_all" => {
@@ -601,7 +657,8 @@ pub(super) async fn tool_director_arrange_shots(ctx: &McpContext, args: &Value) 
                 apply_shot_patch(&mut s, item, &shared_snapshot);
                 next_shots.push(s);
             }
-            proj.shots = next_shots;
+            let old_shots = std::mem::replace(&mut proj.shots, next_shots);
+            cleanup_unreferenced_shot_files(ctx, &project_id, &old_shots, &proj);
         }
         other => return Err(AppError::msg(format!("不支持的 action: {other}"))),
     }
@@ -645,7 +702,7 @@ pub(super) async fn tool_director_export_pack(ctx: &McpContext, args: &Value) ->
     let project_id = req_str(args, "projectId")?;
     let proj = store::get_project(&ctx.paths, &project_id)?;
     let dest = match opt_str(args, "outZipPath") {
-        Some(p) => PathBuf::from(p),
+        Some(p) => ctx.paths.resolve_server_output_path(&p)?,
         None => {
             let safe_title: String = proj
                 .title
@@ -689,9 +746,13 @@ pub(super) async fn tool_director_import_pack(ctx: &McpContext, args: &Value) ->
         let downloaded = download_remote_media_to_uploads(&ctx.paths, &url, "zip").await?;
         (downloaded, true)
     } else if let Some(zp) = opt_str(args, "zipPath") {
-        (PathBuf::from(zp), false)
+        (ctx.paths.resolve_server_input_path(&zp)?, true)
     } else if let Some(rp) = opt_str(args, "relPath") {
-        (ctx.paths.resolve_safe_rel_path(&rp)?, false)
+        (
+            ctx.paths
+                .resolve_safe_rel_path_in(&rp, &["projects/", "outputs/", "data/uploads/"])?,
+            false,
+        )
     } else {
         return Err(AppError::msg(
             "导入工程包需要传入 zipPath、relPath 或 mediaUrl",

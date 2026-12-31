@@ -87,26 +87,50 @@ pub(super) fn remap_prompt_tags(
     aud_map: &BTreeMap<usize, usize>,
 ) -> String {
     let re = Regex::new(r"(?i)<(Picture|Video|Audio)\s+(\d+)\s*>").unwrap();
-    re.replace_all(prompt, |caps: &regex::Captures| {
+    let mut dropped_any = false;
+    let replaced = re.replace_all(prompt, |caps: &regex::Captures| {
         let raw_kind = caps[1].to_ascii_lowercase();
         let old_num: usize = caps[2].parse().unwrap_or(1);
-        match raw_kind.as_str() {
-            "picture" => img_map
-                .get(&old_num)
-                .map(|n| format!("<Picture {n}>"))
-                .unwrap_or_else(|| caps[0].to_string()),
-            "video" => vid_map
-                .get(&old_num)
-                .map(|n| format!("<Video {n}>"))
-                .unwrap_or_else(|| caps[0].to_string()),
-            "audio" => aud_map
-                .get(&old_num)
-                .map(|n| format!("<Audio {n}>"))
-                .unwrap_or_else(|| caps[0].to_string()),
-            _ => caps[0].to_string(),
+        let mapped = match raw_kind.as_str() {
+            "picture" => img_map.get(&old_num).map(|n| format!("<Picture {n}>")),
+            "video" => vid_map.get(&old_num).map(|n| format!("<Video {n}>")),
+            "audio" => aud_map.get(&old_num).map(|n| format!("<Audio {n}>")),
+            _ => Some(caps[0].to_string()),
+        };
+        match mapped {
+            Some(tag) => tag,
+            None => {
+                // 超出单镜槽位上限或指向已删除素材的悬空标签自动剔除，避免 TELA 引用越界报错
+                dropped_any = true;
+                String::new()
+            }
         }
-    })
-    .to_string()
+    });
+    if !dropped_any {
+        return replaced.into_owned();
+    }
+    // 剔除悬空标签后按行整理多余空格，保留原有换行结构
+    replaced
+        .lines()
+        .map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut prev_space = false;
+            for ch in line.trim().chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !prev_space {
+                        out.push(' ');
+                        prev_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    prev_space = false;
+                }
+            }
+            out
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn apply_ref_image_size_suffix(abs_path: String, ref_image_size: &str) -> String {

@@ -2,6 +2,7 @@
 //! 系统引导、环境体检、配置管理、MCP 开关、引擎控制、存储诊断与目录浏览命令
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use crate::commands::{
     AppState, BootstrapInfo, CleanupCachesResult, LicenseBundle, ServerDirEntry, ServerDirListing,
@@ -44,19 +45,69 @@ fn dir_size_bytes(dir: &std::path::Path, follow_symlinks: bool) -> u64 {
     total
 }
 
-fn clear_dir_children(dir: &std::path::Path) -> u64 {
+fn is_recently_modified(meta: &std::fs::Metadata, min_age: Duration) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+        .map(|age| age < min_age)
+        .unwrap_or(false)
+}
+
+fn is_active_temp_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.starts_with("export_base_")
+        || low.starts_with("export_up_")
+        || low.starts_with("mcp_inspect_")
+        || low.ends_with(".tmp")
+        || low.contains(".tmp.")
+}
+
+fn clear_dir_children_filtered(
+    dir: &std::path::Path,
+    min_age: Option<Duration>,
+    skip_active_temp: bool,
+) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut freed = 0u64;
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
-            let sz = dir_size_bytes(&p, false);
-            if std::fs::remove_dir_all(&p).is_ok() {
-                freed += sz;
+        if let Some(age_gate) = min_age {
+            if let Ok(meta) = entry.metadata() {
+                if is_recently_modified(&meta, age_gate) {
+                    continue;
+                }
             }
-        } else if p.is_file() {
+        }
+        if skip_active_temp {
+            if let Some(name) = entry.file_name().to_str() {
+                if is_active_temp_name(name) {
+                    if let Ok(meta) = entry.metadata() {
+                        if is_recently_modified(&meta, Duration::from_secs(30 * 60)) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if ft.is_dir() {
+            if skip_active_temp {
+                freed += clear_dir_children_filtered(&p, min_age, true);
+                let _ = std::fs::remove_dir(&p);
+            } else {
+                let sz = dir_size_bytes(&p, false);
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    freed += sz;
+                }
+            }
+        } else if ft.is_file() {
             let sz = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
             if std::fs::remove_file(&p).is_ok() {
                 freed += sz;
@@ -132,11 +183,17 @@ pub(crate) async fn cleanup_temp_caches_impl(
     if still_running {
         skipped_active_spill = dir_size_bytes(&paths.spill_dir, false) > 0;
     } else {
-        freed_bytes += clear_dir_children(&paths.spill_dir);
+        freed_bytes += clear_dir_children_filtered(&paths.spill_dir, None, false);
     }
-    freed_bytes += clear_dir_children(&paths.cache_dir);
-    freed_bytes += clear_dir_children(&paths.live_preview_dir);
-    freed_bytes += clear_dir_children(&paths.uploads_dir());
+    // 跳过 30 分钟内活跃的导出/审片/转码临时文件，避免误删进行中任务产物
+    freed_bytes += clear_dir_children_filtered(&paths.cache_dir, None, true);
+    freed_bytes += clear_dir_children_filtered(&paths.live_preview_dir, None, false);
+    // 跳过 10 分钟内的新鲜上传暂存文件，避免误删正在上传或尚未完成导入的文件
+    freed_bytes += clear_dir_children_filtered(
+        &paths.uploads_dir(),
+        Some(Duration::from_secs(10 * 60)),
+        false,
+    );
     CleanupCachesResult {
         freed_bytes,
         stopped_engine,
@@ -169,14 +226,21 @@ pub async fn get_config(state: &AppState) -> AppResult<AppConfig> {
 }
 
 pub async fn save_config(state: &AppState, mut config: AppConfig) -> AppResult<AppConfig> {
-    {
-        let current = state.config.read().await;
-        if config.mcp.token.trim().is_empty() && !current.mcp.token.trim().is_empty() {
-            config.mcp = current.mcp.clone();
-        }
-    }
+    let mut current = state.config.write().await;
+    // 始终保留当前受控的 MCP 配置状态，防止普通设置保存覆盖 mcp_* 的并发变更或造成运行态失步
+    config.mcp = current.mcp.clone();
     state.paths.save_config(&config)?;
-    *state.config.write().await = config.clone();
+    *current = config.clone();
+    Ok(config)
+}
+
+/// WebUI 专用配置保存：除 MCP 配置外，同样保留服务端原有 `custom_tela_bin`，防止远程覆写可执行文件路径触发 RCE
+pub async fn save_config_web(state: &AppState, mut config: AppConfig) -> AppResult<AppConfig> {
+    let mut current = state.config.write().await;
+    config.mcp = current.mcp.clone();
+    config.custom_tela_bin = current.custom_tela_bin.clone();
+    state.paths.save_config(&config)?;
+    *current = config.clone();
     Ok(config)
 }
 
@@ -313,7 +377,7 @@ pub async fn browse_server_dir(
             });
         }
     }
-    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.sort_by_key(|a| a.name.to_lowercase());
     dirs.truncate(200);
 
     Ok(ServerDirListing {
@@ -342,17 +406,87 @@ pub async fn read_license_notices(state: &AppState) -> AppResult<LicenseBundle> 
     })
 }
 
+#[cfg(windows)]
+fn is_dangerous_windows_target(raw: &str, p: &std::path::Path) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    if p.is_file() {
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(
+            ext.as_deref(),
+            Some(
+                "exe"
+                    | "bat"
+                    | "cmd"
+                    | "com"
+                    | "ps1"
+                    | "vbs"
+                    | "vbe"
+                    | "js"
+                    | "jse"
+                    | "wsf"
+                    | "msi"
+                    | "scr"
+                    | "lnk"
+                    | "pif"
+                    | "hta"
+                    | "cpl"
+                    | "reg"
+            )
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn explorer_safe_display(p: &std::path::Path) -> AppResult<String> {
+    let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let raw = canon.to_string_lossy();
+    let cleaned = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .to_string();
+    if cleaned.starts_with(r"\\")
+        || cleaned.contains(',')
+        || cleaned.contains('"')
+        || cleaned.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::msg("目标路径包含不受支持的特殊字符或网络路径"));
+    }
+    Ok(cleaned)
+}
+
 pub async fn open_path_in_os(path: String) -> AppResult<()> {
-    let p = PathBuf::from(path.trim());
+    let raw = path.trim();
+    let p = PathBuf::from(raw);
     if !p.exists() {
         return Err(AppError::msg("目标路径不存在"));
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(&p)
-            .spawn()
-            .map_err(|e| AppError::msg(format!("打开目录失败: {e}")))?;
+        if is_dangerous_windows_target(raw, &p) {
+            return Err(AppError::msg("出于安全限制，禁止直接打开可执行文件或 UNC 网络路径"));
+        }
+        let safe = explorer_safe_display(&p)?;
+        if p.is_dir() {
+            std::process::Command::new("explorer.exe")
+                .arg(&safe)
+                .spawn()
+                .map_err(|e| AppError::msg(format!("打开目录失败: {e}")))?;
+        } else {
+            // 非目录文件一律改为在资源管理器中选中定位，避免意外执行
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{safe}"))
+                .spawn()
+                .map_err(|e| AppError::msg(format!("定位文件失败: {e}")))?;
+        }
     }
     Ok(())
 }

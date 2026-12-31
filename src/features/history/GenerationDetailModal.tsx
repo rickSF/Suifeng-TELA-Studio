@@ -1,5 +1,9 @@
+import { readLocalJson, writeLocalJson } from '@/shared/lib/studioStorage'
+import { studioKey } from '@/shared/lib/compute'
+import { queueFiles } from '@/shared/lib/queueFiles'
+import { PullButton } from '@/features/kit/ComputeSwitch'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   IconAlertTriangle,
   IconArrowUpRight,
@@ -10,15 +14,26 @@ import {
   IconExternalLink,
   IconFolderOpen,
   IconMusic,
+  IconPlayerPauseFilled,
   IconSparkles,
+  IconStar,
+  IconX,
   IconTrash,
   IconVideo,
   IconWand
 } from '@tabler/icons-react'
+import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle
+} from '@/components/ui/dialog'
 import { BeforeAfterSlider } from '@/components/studio/BeforeAfterSlider'
 import { MediaZoomViewer } from '@/components/studio/MediaZoomViewer'
 import { openMediaLightbox, StudioImage } from '@pixlab-studio/studio'
@@ -31,7 +46,7 @@ import {
   needsBrowserCompatVideo,
   telaApi
 } from '@/shared/lib/telaBridge'
-import { useStudioStore } from '@/stores/useStudioStore'
+import { useStudioStore, type ExtendedQuickDraftPrefill } from '@/stores/useStudioStore'
 import type {
   DirectorProject,
   DirectorQualityPreset,
@@ -39,11 +54,198 @@ import type {
   DirectorShotTake,
   GenerationRecord,
   HistoryAssetItem,
-  QuickDraftPrefill,
   QuickOutputItem,
   QuickVideoRefMode
 } from '@/shared/types/director'
 import { cn } from '@/lib/utils'
+
+// Studio storage scopes this index per local workspace / connected cloud instance.
+// Keep only IDs and user labels here; old ledgers and the source media stay untouched.
+const MARKS_KEY = 'v12:history-marks'
+const MARKS_CHANGED = 'studio:history-marks-changed'
+export type HistoryMark = { favorite: boolean; tags: string[] }
+export function historyMarkKey(r: GenerationRecord) {
+  if (r.quickItemId) return 'quick:' + r.quickItemId
+  if (r.takeId && r.projectId) return 'take:' + r.projectId + ':' + r.takeId
+  return 'record:' + r.id
+}
+const asTags = (raw: unknown) => Array.isArray(raw)
+  ? [...new Set(raw.filter((t): t is string => typeof t === 'string').map(t => t.trim()).filter(Boolean))]
+  : []
+function loadMarks() {
+  const marks = new Map<string, HistoryMark>()
+  for (const item of readLocalJson<(HistoryMark & { key: string })[]>(MARKS_KEY, [])) {
+    if (typeof item?.key !== 'string') continue
+    const tags = asTags(item.tags)
+    if (item.favorite === true || tags.length) marks.set(item.key, { favorite: item.favorite === true, tags })
+  }
+  return marks
+}
+export function updateHistoryMark(keys: string[], patch: Partial<HistoryMark>) {
+  const marks = loadMarks()
+  for (const key of keys) {
+    const previous = marks.get(key)
+    const tags = asTags(patch.tags ?? previous?.tags)
+    const favorite = patch.favorite ?? previous?.favorite ?? false
+    if (favorite || tags.length) marks.set(key, { favorite, tags })
+    else marks.delete(key)
+  }
+  const payload = [...marks].map(([key, value]) => ({ key, ...value }))
+  writeLocalJson(MARKS_KEY, payload)
+  if (JSON.stringify(readLocalJson<unknown[]>(MARKS_KEY, [])) !== JSON.stringify(payload)) {
+    useStudioStore.getState().pushToast('error', '收藏或标签保存失败，请检查本机存储空间。')
+    return false
+  }
+  window.dispatchEvent(new Event(MARKS_CHANGED))
+  return true
+}
+export function useHistoryMarks() {
+  const [marks, setMarks] = useState(loadMarks)
+  useEffect(() => {
+    const refresh = () => setMarks(loadMarks())
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === studioKey(MARKS_KEY)) refresh()
+    }
+    window.addEventListener(MARKS_CHANGED, refresh)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener(MARKS_CHANGED, refresh)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+  return marks
+}
+
+export function historyToolPath(rec: GenerationRecord): string | null {
+  return rec.status === 'succeeded' ? toolMediaPath(rec.outputRelPath) : null
+}
+
+const TOOL_VIDEO = /\.(mp4|mov|mkv|webm|avi)$/i
+function toolMediaPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const path = value.replaceAll('\\', '/')
+  if (!/^(outputs|projects)\//.test(path) || /[:?#\x00-\x1f]/.test(path)) return null
+  if (path.split('/').some(s => !s || s === '.' || s === '..')) return null
+  return /\.(png|jpe?g|webp|bmp|mp4|mov|mkv|webm|avi)$/i.test(path) ? path : null
+}
+
+// Reuse edits on the original source, never on the rendered result. A direct
+// "到…" action intentionally starts a new edit from the selected output instead.
+export function toolDraftFromRecord(rec: GenerationRecord) {
+  const meta = rec.extraParams ?? {}
+  const kind = meta.tool
+  if (kind !== 'facefix' && kind !== 'inpaint' && kind !== 'dub') return null
+  const canvas = toolMediaPath(rec.sourceRelPath)
+  if (!canvas || (kind === 'dub' && !TOOL_VIDEO.test(canvas))) {
+    throw Error('原始素材路径无效。请在创作工具中重新选择本工作区的原始图片或视频。')
+  }
+  const mask = kind === 'dub' || !meta.mask ? '' : toolMediaPath(meta.mask)
+  if (mask === null || (TOOL_VIDEO.test(mask) && (!TOOL_VIDEO.test(canvas) || !/\.mp4$/i.test(mask)))) {
+    throw Error('历史蒙版路径或格式无效。请在创作工具中重新导入蒙版。')
+  }
+  const bounded = (n: unknown, min: number, max: number, fallback: number, integer = true) =>
+    typeof n === 'number' && Number.isFinite(n) && (!integer || Number.isInteger(n)) && n >= min && n <= max ? n : fallback
+  const seed = bounded(rec.seed, 0, Number.MAX_SAFE_INTEGER, -1)
+  const draft = {
+    canvas, mask, prompt: rec.prompt || '',
+    grow: bounded(meta.grow, 0, 128, 0), feather: bounded(meta.feather, 0, 256, 0),
+    denoise: bounded(meta.denoise, 0.05, 1, 0.65, false), invert: meta.invert === true,
+    seed: seed < 0 ? '' : String(seed), steps: bounded(rec.steps, 1, 60, 12)
+  }
+  return { kind, draft } as const
+}
+
+type HistoryTool = 'facefix' | 'inpaint' | 'dub' | 'refmod'
+async function openHistoryTool(kind: HistoryTool, onClose: () => void, source: string | Record<string, unknown>) {
+  const editor = useStudioStore.getState()
+  if (editor.viewMode === 'project') {
+    await editor.flushSave()
+    const now = useStudioStore.getState()
+    if (now.dirty || now.saving || now.activeProject?.id !== editor.activeProject?.id) {
+      editor.pushToast('error', '请先保存当前工程，再将素材带入创作工具。')
+      return
+    }
+  }
+  const isNewEdit = typeof source === 'string'
+  const next = isNewEdit ? { kind, path: source } : {}
+  const active = 'v12:active'
+  const incoming = 'v12:take-in'
+  const key = 'v12:tool:' + kind
+  const previous = readLocalJson<Record<string, unknown>>(key, {})
+  const lastTab = readLocalJson<string>(active, 'facefix')
+  if (!isNewEdit) writeLocalJson(key, source)
+  writeLocalJson(incoming, next)
+  writeLocalJson(active, kind)
+  if (JSON.stringify(readLocalJson(incoming, {})) !== JSON.stringify(next) ||
+      readLocalJson<string>(active, '') !== kind ||
+      (!isNewEdit && JSON.stringify(readLocalJson(key, {})) !== JSON.stringify(source))) {
+    writeLocalJson(incoming, {})
+    writeLocalJson(active, lastTab)
+    if (!isNewEdit) writeLocalJson(key, previous)
+    editor.pushToast('error', '未能带入素材，请检查本机存储空间。')
+    return
+  }
+  onClose()
+  if (editor.viewMode === 'project') await editor.goHome('tools')
+  else editor.setHomeSection('tools')
+}
+
+function HistoryActions({ record, onClose }: { record: GenerationRecord; onClose: () => void }) {
+  const marks = useHistoryMarks()
+  const key = historyMarkKey(record)
+  const mark = marks.get(key)
+  const tags = mark?.tags ?? []
+  const [draft, setDraft] = useState('')
+  const pushToast = useStudioStore(s => s.pushToast)
+  const path = historyToolPath(record)
+  const addTags = () => {
+    const next = asTags([...tags, ...draft.split(/[,，、]/)])
+    if (next.some(tag => tag.length > 24) || next.length > 12) {
+      pushToast('error', '每条作品最多添加 12 个标签，每个标签最多 24 个字符。')
+      return
+    }
+    if (updateHistoryMark([key], { tags: next })) setDraft('')
+  }
+  const sendTo = async (kind: HistoryTool) => {
+    if (path) await openHistoryTool(kind, onClose, path)
+  }
+  return (
+    <section aria-label="收藏、标签与创作工具" className="flex flex-col gap-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant={mark?.favorite ? 'accent' : 'secondary'}
+          aria-pressed={!!mark?.favorite} onClick={() => updateHistoryMark([key], { favorite: !mark?.favorite })}>
+          <IconStar fill={mark?.favorite ? 'currentColor' : 'none'} />
+          {mark?.favorite ? '已收藏' : '收藏'}
+        </Button>
+        {path && <>
+          <Button size="sm" variant="outline" onClick={() => void sendTo('facefix')}>到脸部修复<IconArrowUpRight /></Button>
+          <Button size="sm" variant="outline" onClick={() => void sendTo('refmod')}>到 RefMod<IconArrowUpRight /></Button>
+          <Button size="sm" variant="outline" onClick={() => void sendTo('inpaint')}>到局部重绘<IconArrowUpRight /></Button>
+          {TOOL_VIDEO.test(path) && (
+            <Button size="sm" variant="outline" onClick={() => void sendTo('dub')}>到视频配音<IconArrowUpRight /></Button>
+          )}
+        </>}
+      </div>
+      <form className="flex items-center gap-2" onSubmit={e => { e.preventDefault(); addTags() }}>
+        <Input aria-label="添加作品标签" placeholder="添加标签，多个用逗号分隔" className="min-w-0 flex-1"
+          value={draft} maxLength={300} onChange={e => setDraft(e.target.value)} />
+        <Button type="submit" size="sm" variant="secondary" disabled={!draft.trim()}>添加</Button>
+      </form>
+      {tags.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {tags.map(label => (
+            <button type="button" key={label} title={'移除标签 ' + label} aria-label={'移除标签 ' + label}
+              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md bg-[var(--studio-surface-2)] px-2 py-1 text-xs hover:text-rose-500"
+              onClick={() => updateHistoryMark([key], { tags: tags.filter(t => t !== label) })}>
+              <span className="truncate">{label}</span><IconX className="size-3 shrink-0" />
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="text-xs text-muted-foreground">收藏与标签仅保存在此设备，按算力工作区分开显示。</p>
+    </section>
+  )
+}
 
 export function formatDateTime(ts: number): string {
   if (!ts || ts <= 0) return '—'
@@ -228,6 +430,9 @@ export function directorTakeToFallbackRecord(
     seed: take.seed ?? shot.seed ?? null,
     audioMode: shot.audioOverride ? shot.audioMode : project.canvas.audioMode,
     refMode: shot.mode,
+    extraParams: shot.refmodId && !isUpscale
+      ? { refmodId: shot.refmodId, refmodStrength: shot.refmodStrength }
+      : null,
     firstFrameRel: shot.startFrame?.relPath ?? null,
     lastFrameRel: shot.endFrame?.relPath ?? null,
     refImageRels: shot.refs.map((r) => r.relPath),
@@ -265,7 +470,7 @@ export function historyAssetToFallbackRecord(item: HistoryAssetItem): Generation
 /** 将一条历史记录转换为快捷创作台可一键回填的 QuickDraftPrefill */
 export function buildQuickPrefillFromRecord(
   rec: GenerationRecord
-): Omit<QuickDraftPrefill, 'nonce'> {
+): Omit<ExtendedQuickDraftPrefill, 'nonce'> {
   const extra = rec.extraParams || {}
   if (rec.taskKind === 'upscale') {
     const upRaw =
@@ -281,12 +486,40 @@ export function buildQuickPrefillFromRecord(
       baseUp === 'taomate_refvsr'
         ? baseUp
         : undefined
+    const rawColorFix = extra.colorFix ?? extra.upscaleColorFix
+    const upscaleColorFix =
+      rawColorFix === 'lab' ||
+      rawColorFix === 'wavelet' ||
+      rawColorFix === 'adain' ||
+      rawColorFix === 'off'
+        ? rawColorFix
+        : null
+    const rawSteps = extra.steps ?? extra.upscaleSteps
+    const upscaleSteps = rawSteps === 1 ? 1 : rawSteps === 2 ? 2 : null
+    const rawScale = extra.scale ?? extra.upscaleScale
+    const rawDenoise = extra.upscaleDenoise ?? extra.denoise
     return {
       tab: 'upscale',
       upscaleSourcePath: rec.sourceRelPath || rec.outputRelPath || null,
       upscaler: validUp,
-      upscalePrompt: typeof extra.upscalePrompt === 'string' ? extra.upscalePrompt : null,
-      upscaleDenoise: typeof extra.upscaleDenoise === 'number' ? extra.upscaleDenoise : null
+      upscalePrompt:
+        typeof extra.upscalePrompt === 'string'
+          ? extra.upscalePrompt
+          : typeof extra.prompt === 'string'
+            ? extra.prompt
+            : null,
+      upscaleDenoise: typeof rawDenoise === 'number' ? rawDenoise : null,
+      upscaleScale: typeof rawScale === 'number' ? rawScale : null,
+      upscaleColorFix,
+      upscaleNoise: typeof extra.noise === 'number' ? extra.noise : null,
+      upscaleTile: typeof extra.tile === 'number' ? extra.tile : null,
+      upscaleTileOverlap: typeof extra.tileOverlap === 'number' ? extra.tileOverlap : null,
+      upscaleBatch: typeof extra.batch === 'number' ? extra.batch : null,
+      upscaleOverlap: typeof extra.overlap === 'number' ? extra.overlap : null,
+      upscaleDetail: typeof extra.detail === 'number' ? extra.detail : null,
+      upscaleInterval: typeof extra.interval === 'number' ? extra.interval : null,
+      upscaleSteps,
+      seed: rec.seed ?? null
     }
   }
   if (rec.mediaKind === 'image') {
@@ -299,17 +532,21 @@ export function buildQuickPrefillFromRecord(
       : lowModel.includes('h3_image') || lowModel.includes('h3-image')
         ? 'h3_image'
         : 'auto'
+    const isEditOrRefine =
+      rec.taskKind === 'i2i' ||
+      rec.taskKind === 'refine' ||
+      Boolean(rec.preset?.startsWith('refine:'))
     return {
       tab: 'image',
-      imageMode: rec.taskKind === 'i2i' ? 'edit' : 'generate',
+      imageMode: isEditOrRefine && rec.sourceRelPath ? 'edit' : 'generate',
       imageModel,
       prompt: rec.prompt,
       aspectRatio: rec.aspectRatio || '16:9',
       megapixels: mpRaw,
-      sourceImagePath: rec.taskKind === 'i2i' ? rec.sourceRelPath || null : null,
+      sourceImagePath: isEditOrRefine ? rec.sourceRelPath || null : null,
       refImagePaths: rec.refImageRels || [],
       snapback: typeof extra.snapback === 'boolean' ? extra.snapback : null,
-      secondPass: Boolean(extra.secondPass),
+      secondPass: Boolean(extra.secondPass || rec.taskKind === 'refine'),
       secondPassScale: typeof extra.secondPassScale === 'number' ? extra.secondPassScale : undefined,
       secondPassDenoise:
         typeof extra.secondPassDenoise === 'number' ? extra.secondPassDenoise : undefined,
@@ -318,12 +555,15 @@ export function buildQuickPrefillFromRecord(
     }
   }
 
+  const refmodId = typeof extra.refmodId === 'string' ? extra.refmodId.trim() || null : null
+  const refmodStrength = refmodId && typeof extra.refmodStrength === 'number' && Number.isFinite(extra.refmodStrength)
+    ? Math.min(1, Math.max(0, extra.refmodStrength)) : null
   let refMode: QuickVideoRefMode = 'none'
   const hasOmniRefs =
     (rec.refImageRels && rec.refImageRels.length > 0) ||
     (rec.refVideoRels && rec.refVideoRels.length > 0) ||
     (rec.refAudioRels && rec.refAudioRels.length > 0)
-  if (hasOmniRefs) {
+  if (hasOmniRefs || (refmodId && rec.refMode === 'omni')) {
     refMode = 'omni'
   } else if (rec.firstFrameRel || rec.lastFrameRel) {
     refMode = 'keyframes'
@@ -356,9 +596,11 @@ export function buildQuickPrefillFromRecord(
     seed: rec.seed ?? null,
     audioMode: rec.audioMode === 'none' || rec.audioMode === 'mute' ? 'mute' : 'generate',
     refMode,
+    refmodId,
+    refmodStrength,
     firstFramePath: refMode === 'keyframes' ? rec.firstFrameRel || null : null,
     lastFramePath: refMode === 'keyframes' ? rec.lastFrameRel || null : null,
-    refImagePaths: refMode === 'omni' ? rec.refImageRels : [],
+    refImagePaths: refMode === 'omni' ? rec.refImageRels || [] : [],
     refVideoPaths: refMode === 'omni' ? rec.refVideoRels || [] : [],
     refAudioPaths: refMode === 'omni' ? rec.refAudioRels || [] : []
   }
@@ -369,7 +611,7 @@ interface GenerationDetailModalProps {
   open: boolean
   onClose: () => void
   onDeleted?: (rec: GenerationRecord) => void
-  onDeleteCustom?: (rec: GenerationRecord) => Promise<void>
+  onDeleteCustom?: (rec: GenerationRecord) => Promise<boolean | void>
   onPromoteToProject?: (quickItemId: string) => void
 }
 
@@ -388,11 +630,42 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
   const [compareOn, setCompareOn] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [busyDelete, setBusyDelete] = useState(false)
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [actionBarEl, setActionBarEl] = useState<HTMLDivElement | null>(null)
+  const [playingAudioRel, setPlayingAudioRel] = useState<string | null>(null)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
 
   useEffect(() => {
     setCompareOn(false)
-  }, [record?.id])
+    setDeleteConfirmOpen(false)
+    audioRef.current?.pause()
+    setPlayingAudioRel(null)
+  }, [record?.id, open])
+
+  useEffect(() => {
+    return () => {
+      audioRef.current?.pause()
+      audioRef.current = null
+    }
+  }, [])
+
+  const toggleRefAudio = (relPath: string, url: string) => {
+    if (!url) return
+    if (playingAudioRel === relPath) {
+      audioRef.current?.pause()
+      setPlayingAudioRel(null)
+      return
+    }
+    if (!audioRef.current) {
+      audioRef.current = new Audio()
+      audioRef.current.onended = () => setPlayingAudioRel(null)
+      audioRef.current.onerror = () => setPlayingAudioRel(null)
+    }
+    audioRef.current.pause()
+    audioRef.current.src = url
+    void audioRef.current.play().catch(() => setPlayingAudioRel(null))
+    setPlayingAudioRel(relPath)
+  }
 
   useEffect(() => {
     if (!actionBarEl) return
@@ -437,16 +710,22 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
   }
 
   const handleDelete = async (rec: GenerationRecord) => {
+    if (queueFiles.uses(rec.outputRelPath)) {
+      pushToast('error', '队列中的任务正在使用此作品，请等任务完成或取消排队后再删除。')
+      return
+    }
     setBusyDelete(true)
     try {
       if (onDeleteCustom) {
-        await onDeleteCustom(rec)
+        if (await onDeleteCustom(rec) === false) return
       } else {
         const canDelFile = Boolean(rec.outputRelPath?.startsWith('outputs/'))
         await telaApi.deleteGenerationRecord(rec.id, canDelFile)
         pushToast('info', canDelFile ? '已删除历史记录与本地文件' : '已移除该条历史记录')
       }
+      updateHistoryMark([historyMarkKey(rec)], { favorite: false, tags: [] })
       onDeleted?.(rec)
+      setDeleteConfirmOpen(false)
       onClose()
     } catch (err) {
       pushToast('error', String(err))
@@ -455,9 +734,17 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
     }
   }
 
-  const handleReuseInQuick = (rec: GenerationRecord) => {
-    applyQuickPrefill(buildQuickPrefillFromRecord(rec))
-    onClose()
+  const handleReuse = async (rec: GenerationRecord) => {
+    try {
+      const tool = toolDraftFromRecord(rec)
+      if (tool) {
+        await openHistoryTool(tool.kind, onClose, tool.draft)
+        return
+      }
+      if (await applyQuickPrefill(buildQuickPrefillFromRecord(rec))) onClose()
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err))
+    }
   }
 
   const detailParams = useMemo(() => {
@@ -512,6 +799,12 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
       rows.push({ label: '超清引擎', value: record.upscaler, mono: true })
     }
     if (record.extraParams && typeof record.extraParams === 'object') {
+      if (typeof record.extraParams.refmodId === 'string' && record.extraParams.refmodId) {
+        rows.push({ label: '角色卡 RefMod', value: record.extraParams.refmodId, copy: true })
+        if (typeof record.extraParams.refmodStrength === 'number') {
+          rows.push({ label: '角色卡强度', value: record.extraParams.refmodStrength.toFixed(2) })
+        }
+      }
       if (record.extraParams.secondPass) {
         const sc =
           typeof record.extraParams.secondPassScale === 'number'
@@ -587,7 +880,8 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
   }, [record])
 
   return (
-    <Dialog open={open && Boolean(record)} onOpenChange={(next) => !next && onClose()}>
+    <>
+    <Dialog open={open && Boolean(record)} onOpenChange={(next) => !next && !busyDelete && onClose()}>
       <DialogContent className="flex max-h-[88vh] w-[96vw] max-w-5xl flex-col gap-0 overflow-hidden p-0">
         <DialogHeader className="shrink-0 border-b border-[var(--studio-border)] px-5 py-3.5 pr-12">
           <div className="flex flex-wrap items-center gap-2">
@@ -620,6 +914,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                   compareOn && record.sourceRelPath ? (
                     <div className="size-full">
                       <BeforeAfterSlider
+                        key={`${record.id}:${record.outputRelPath}`}
                         kind={record.mediaKind}
                         leftUrl={
                           record.mediaKind === 'video'
@@ -662,9 +957,9 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                     />
                   )
                 ) : (
-                  <div className="flex flex-col items-center gap-2.5 p-6 text-center text-zinc-400">
-                    <IconAlertTriangle className="size-9 text-rose-400" />
-                    <div className="text-sm font-medium text-zinc-200">
+                  <div className="flex flex-col items-center gap-2.5 p-6 text-center text-muted-foreground">
+                    <IconAlertTriangle className="size-9 text-rose-500 dark:text-rose-400" />
+                    <div className="text-sm font-medium text-foreground">
                       {record.status === 'failed'
                         ? '本次任务生成失败'
                         : record.status === 'cancelled'
@@ -672,7 +967,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                           : '输出文件不可用'}
                     </div>
                     {record.error && (
-                      <div className="allow-select max-w-md text-xs leading-relaxed text-rose-300">
+                      <div className="allow-select max-w-md text-xs leading-relaxed text-rose-600 dark:text-rose-300">
                         {record.error}
                       </div>
                     )}
@@ -709,6 +1004,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                         {isTauriRuntime() ? '打开所在文件夹' : '下载文件'}
                       </Button>
                     )}
+                    {record.status === 'succeeded' && record.outputRelPath && <PullButton id={record.id} />}
                     {record.projectId && (
                       <Button
                         size="sm"
@@ -744,7 +1040,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                         size="sm"
                         variant="accent"
                         className="shrink-0 whitespace-nowrap"
-                        onClick={() => handleReuseInQuick(record)}
+                        onClick={() => void handleReuse(record)}
                       >
                         {record.mediaKind === 'image' ? (
                           <IconWand />
@@ -753,7 +1049,8 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                         ) : (
                           <IconArrowUpRight />
                         )}
-                        复用参数再生成
+                        {['facefix', 'inpaint', 'dub'].includes(String(record.extraParams?.tool))
+                          ? '复用原素材与参数' : '复用参数再生成'}
                       </Button>
                     )}
                   </div>
@@ -763,7 +1060,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                     variant="destructive"
                     className="shrink-0 whitespace-nowrap"
                     disabled={busyDelete}
-                    onClick={() => void handleDelete(record)}
+                    onClick={() => setDeleteConfirmOpen(true)}
                   >
                     <IconTrash />
                     删除
@@ -774,6 +1071,7 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
 
             {/* 右侧：结构化元数据详情 */}
             <div className="flex min-h-0 flex-col gap-4 overflow-y-auto bg-[var(--studio-surface)] p-5">
+              <HistoryActions key={historyMarkKey(record)} record={record} onClose={onClose} />
               <Card>
                 <CardContent className="grid grid-cols-2 gap-3 p-3.5">
                   <div className="flex flex-col gap-0.5">
@@ -924,14 +1222,27 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
                               </button>
                             )
                           }
+                          const isPlayingAud = playingAudioRel === m.relPath
                           return (
-                            <span
+                            <button
                               key={`${m.relPath}-${idx}`}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-700 dark:text-amber-300"
+                              type="button"
+                              title={isPlayingAud ? '点击暂停试听' : '点击试听参考音频'}
+                              onClick={() => toggleRefAudio(m.relPath, url)}
+                              className={cn(
+                                'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition',
+                                isPlayingAud
+                                  ? 'border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                                  : 'border-amber-500/30 bg-amber-500/10 text-amber-700 hover:bg-amber-500/18 dark:text-amber-300'
+                              )}
                             >
-                              <IconMusic className="size-3.5" />
+                              {isPlayingAud ? (
+                                <IconPlayerPauseFilled className="size-3.5" />
+                              ) : (
+                                <IconMusic className="size-3.5" />
+                              )}
                               <span>{m.label}</span>
-                            </span>
+                            </button>
                           )
                         })}
                     </div>
@@ -981,5 +1292,43 @@ export const GenerationDetailModal: React.FC<GenerationDetailModalProps> = ({
         )}
       </DialogContent>
     </Dialog>
+
+    <Dialog
+      open={deleteConfirmOpen && Boolean(record)}
+      onOpenChange={(next) => {
+        if (!busyDelete) setDeleteConfirmOpen(next)
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>确认删除该条记录？</DialogTitle>
+          <DialogDescription>
+            {record?.outputRelPath?.startsWith('outputs/') || onDeleteCustom
+              ? '将永久删除该条生成记录及对应的本地输出文件，此操作不可撤销。'
+              : '将从生成历史中移除该条记录（不影响项目内原有素材），此操作不可撤销。'}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            variant="secondary"
+            disabled={busyDelete}
+            onClick={() => setDeleteConfirmOpen(false)}
+          >
+            取消
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={busyDelete || !record}
+            onClick={() => {
+              if (record) void handleDelete(record)
+            }}
+          >
+            <IconTrash />
+            {busyDelete ? '删除中…' : '确认删除'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   )
 }

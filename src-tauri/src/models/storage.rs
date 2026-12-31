@@ -1,7 +1,7 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 本地及 ComfyUI 共享模型查找、安全删除与磁盘占用统计
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -14,11 +14,6 @@ pub struct ModelsStorageSummary {
     pub local_bytes: u64,
     pub local_file_count: usize,
     pub external_linked: bool,
-}
-
-
-fn nonempty_file(path: &Path) -> bool {
-    path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 fn shared_model_path(root: &Path, target: &Path) -> bool {
@@ -45,47 +40,24 @@ fn shared_model_path(root: &Path, target: &Path) -> bool {
 }
 
 pub(crate) fn find_installed_file(paths: &AppPaths, cfg: &AppConfig, dest_rel: &str) -> Option<(String, bool)> {
-    let primary = paths.models_dir.join(dest_rel);
-    if nonempty_file(&primary) {
-        return Some((primary.to_string_lossy().to_string(), shared_model_path(&paths.models_dir, &primary)));
-    }
-    if let Some(cm) = cfg
-        .comfyui_models_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let root = PathBuf::from(cm);
-        let direct = root.join(dest_rel);
-        if nonempty_file(&direct) {
-            return Some((direct.to_string_lossy().to_string(), true));
-        }
-        // 也检查同文件名落在 ComfyUI 常见同义子目录下（如 unet / clip / SEEDVR2 / model_patches）
-        if let Some(fname) = Path::new(dest_rel).file_name() {
-            for alt_sub in [
-                "diffusion_models",
-                "unet",
-                "text_encoders",
-                "clip",
-                "vae",
-                "vae_approx",
-                "loras",
-                "upscale_models",
-                "latent_upscale_models",
-                "model_patches",
-                "SEEDVR2",
-            ] {
-                let candidate = root.join(alt_sub).join(fname);
-                if nonempty_file(&candidate) {
-                    return Some((candidate.to_string_lossy().to_string(), true));
-                }
-            }
-        }
-    }
-    None
+    let dest = Path::new(dest_rel);
+    let sub = dest.parent()?.to_str()?;
+    let name = dest.file_name()?.to_str()?;
+    let categories: &[&str] = match sub {
+        "diffusion_models" | "unet" => &["diffusion_models", "unet"],
+        "text_encoders" | "clip" => &["text_encoders", "clip"],
+        "vae" | "vae_approx" => &["vae", "vae_approx"],
+        "upscale_models" if ["seedvr2", "relayvsr"].iter().any(|s| name.to_ascii_lowercase().contains(s)) =>
+            &["upscale_models", "diffusion_models", "unet", "SEEDVR2"],
+        "upscale_models" | "latent_upscale_models" => &["upscale_models", "latent_upscale_models"],
+        _ => &[sub],
+    };
+    let hit = crate::paths::resolve_model_file(paths, cfg, categories, name)?;
+    let external = !hit.starts_with(&paths.models_dir) || shared_model_path(&paths.models_dir, &hit);
+    Some((hit.to_string_lossy().into_owned(), external))
 }
 
-/// 安全删除便携 models/ 目录内的单个权重文件（绝不误删外部 ComfyUI 目录文件）
+/// 安全删除便携 models/ 目录内的单个权重文件或损坏软链（绝不误删外部 ComfyUI 目录文件）
 pub fn delete_local_model_file(paths: &AppPaths, dest_rel: &str) -> AppResult<()> {
     let cleaned = dest_rel.trim().replace('\\', "/");
     if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains("..") || cleaned.contains(':') {
@@ -95,14 +67,17 @@ pub fn delete_local_model_file(paths: &AppPaths, dest_rel: &str) -> AppResult<()
     if shared_model_path(&paths.models_dir, &target) {
         return Err(AppError::msg("该模型位于共享目录，已禁止从模型中心删除。"));
     }
-    if !target.is_file() {
-        return Err(AppError::msg("本地模型目录中未找到该文件（外部复用目录文件受保护，不会删除）"));
+    let sym_meta = std::fs::symlink_metadata(&target).map_err(|_| {
+        AppError::msg("本地模型目录中未找到该文件（外部复用目录文件受保护，不会删除）")
+    })?;
+    if sym_meta.is_dir() {
+        return Err(AppError::msg("目标路径为目录，拒绝删除"));
     }
     std::fs::remove_file(&target)
         .map_err(|e| AppError::msg(format!("删除模型文件失败：{e}")))?;
     // 同时清理可能残留的断点续传分片
     let part = target.with_extension("safetensors.part");
-    if part.is_file() {
+    if std::fs::symlink_metadata(&part).map(|m| !m.is_dir()).unwrap_or(false) {
         let _ = std::fs::remove_file(part);
     }
     Ok(())
@@ -141,12 +116,7 @@ pub fn compute_models_storage(paths: &AppPaths, cfg: &AppConfig) -> ModelsStorag
     let mut local_bytes = 0u64;
     let mut local_file_count = 0usize;
     walk_dir(&paths.models_dir, 0, &mut local_bytes, &mut local_file_count);
-    let external_linked = cfg
-        .comfyui_models_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).exists())
-        .is_some();
+    let external_linked = crate::paths::configured_root(paths, cfg).is_some();
 
     ModelsStorageSummary {
         local_bytes,

@@ -99,7 +99,7 @@ pub struct McpContext {
 impl McpContext {
     pub fn emit_projects_changed(&self, project_id: Option<&str>) {
         if let Some(app) = &self.app {
-            let _ = app.emit(
+            app.emit(
                 "tela://projects-changed",
                 json!({
                     "projectId": project_id,

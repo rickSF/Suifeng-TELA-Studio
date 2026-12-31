@@ -15,9 +15,11 @@ export const DirectorMentionEditor: React.FC<Props> = ({ mentions, ...rest }) =>
         thumbUrl:
           m.kind === 'audio'
             ? m.thumbUrl
-            : m.relPath
-              ? buildThumbUrl(m.relPath, null, 240)
-              : m.thumbUrl,
+            : m.kind === 'video' && m.thumbUrl
+              ? m.thumbUrl
+              : m.relPath
+                ? buildThumbUrl(m.relPath, null, 240)
+                : m.thumbUrl,
         mediaUrl: m.relPath ? buildMediaUrl(m.relPath) : m.thumbUrl,
         fileName: m.relPath
       })),

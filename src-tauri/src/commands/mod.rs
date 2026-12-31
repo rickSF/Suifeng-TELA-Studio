@@ -1,6 +1,8 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 平台无关核心命令层（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一套业务入口）
 
+mod creative;
+pub use creative::CreativeRequest;
 mod h3;
 mod kit;
 mod studio_media;
@@ -135,10 +137,11 @@ pub struct ServerDirListing {
 
 /// 平台无关的核心命令实现（桌面端 Tauri IPC 与云端 WebUI HTTP 共用同一份业务代码）
 pub mod ops {
+    pub use super::creative::run_creative_tool;
     pub use super::h3::VideoContext;
     pub use super::mv::{create_mv_project, MvRequest};
     pub use super::studio_media::{list_studio_media, run_studio_media, StudioMediaRequest};
-    pub use super::kit::{get_kit_status, optimize_prompt};
+    pub use super::kit::{get_kit_status, optimize_prompt, ImageContext};
     pub use super::models::*;
     pub use super::project::*;
     pub use super::quick::*;
@@ -148,7 +151,7 @@ pub mod ops {
         engine_status, engine_stop, get_bootstrap_info, get_config, get_storage_diagnostics,
         mcp_get_status, mcp_regenerate_token, mcp_set_access_mode, mcp_set_enabled, mcp_set_port,
         open_path_in_os, read_license_notices, reveal_path_in_os, reveal_project_file, run_doctor,
-        save_config,
+        save_config, save_config_web,
     };
 }
 

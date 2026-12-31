@@ -1,22 +1,46 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{AppError, AppResult};
-use crate::paths::AppPaths;
+use crate::paths::{atomic_write_string, AppPaths};
 use crate::project::types::{
     DirectorAudioTrack, DirectorCanvasConfig, DirectorPipelineConfig, DirectorProject,
     DirectorProjectSummary, DirectorSharedAssets, DirectorShot, DirectorShotTake,
     DirectorSourceTimeline,
 };
+
+static PROJECT_LOCKS: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn project_lock(project_id: &str) -> Arc<Mutex<()>> {
+    let mut map = PROJECT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(project_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+pub fn ensure_project_exists(paths: &AppPaths, project_id: &str) -> AppResult<PathBuf> {
+    let dir = project_dir(paths, project_id)?;
+    if !dir.join("project.json").is_file() {
+        return Err(AppError::msg(format!("项目不存在: {project_id}")));
+    }
+    Ok(dir)
+}
 
 pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
@@ -255,11 +279,11 @@ pub fn list_projects(paths: &AppPaths) -> AppResult<Vec<DirectorProjectSummary>>
             }
         }
     }
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    items.sort_by_key(|p| Reverse(p.updated_at));
     Ok(items)
 }
 
-pub fn get_project(paths: &AppPaths, project_id: &str) -> AppResult<DirectorProject> {
+fn get_project_locked(paths: &AppPaths, project_id: &str) -> AppResult<DirectorProject> {
     let p_json = project_json_path(paths, project_id)?;
     if !p_json.is_file() {
         return Err(AppError::msg(format!("项目不存在: {project_id}")));
@@ -269,7 +293,7 @@ pub fn get_project(paths: &AppPaths, project_id: &str) -> AppResult<DirectorProj
     Ok(proj)
 }
 
-pub fn save_project(paths: &AppPaths, mut project: DirectorProject) -> AppResult<DirectorProject> {
+fn save_project_locked(paths: &AppPaths, mut project: DirectorProject) -> AppResult<DirectorProject> {
     validate_project_id(&project.id)?;
     let dir = project_dir(paths, &project.id)?;
     for sub in ["assets", "takes", "thumbs", "masks", "exports"] {
@@ -277,11 +301,23 @@ pub fn save_project(paths: &AppPaths, mut project: DirectorProject) -> AppResult
     }
     project.updated_at = now_ms();
     let p_json = dir.join("project.json");
-    let tmp = dir.join("project.json.tmp");
     let serialized = serde_json::to_string_pretty(&project)?;
-    fs::write(&tmp, serialized)?;
-    fs::rename(&tmp, &p_json)?;
+    atomic_write_string(&p_json, &serialized)?;
     Ok(project)
+}
+
+pub fn get_project(paths: &AppPaths, project_id: &str) -> AppResult<DirectorProject> {
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    get_project_locked(paths, project_id)
+}
+
+pub fn save_project(paths: &AppPaths, project: DirectorProject) -> AppResult<DirectorProject> {
+    validate_project_id(&project.id)?;
+    let lock = project_lock(&project.id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    save_project_locked(paths, project)
 }
 
 pub fn create_project(
@@ -303,9 +339,12 @@ pub fn rename_project(
     if clean.is_empty() {
         return Err(AppError::msg("项目名称不能为空"));
     }
-    let mut proj = get_project(paths, project_id)?;
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut proj = get_project_locked(paths, project_id)?;
     proj.title = clean.to_string();
-    let saved = save_project(paths, proj)?;
+    let saved = save_project_locked(paths, proj)?;
     Ok(summarize_project(&saved))
 }
 
@@ -313,11 +352,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&p, &target)?;
-        } else if p.is_file() {
+        } else if ft.is_file() {
             fs::copy(&p, &target)?;
         }
     }
@@ -325,6 +368,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
 }
 
 pub fn duplicate_project(paths: &AppPaths, project_id: &str) -> AppResult<DirectorProject> {
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let src_dir = project_dir(paths, project_id)?;
     let src_json = src_dir.join("project.json");
     if !src_json.is_file() {
@@ -347,11 +393,38 @@ pub fn duplicate_project(paths: &AppPaths, project_id: &str) -> AppResult<Direct
 }
 
 pub fn delete_project(paths: &AppPaths, project_id: &str) -> AppResult<()> {
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let dir = project_dir(paths, project_id)?;
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }
     Ok(())
+}
+
+/// Reserve a fresh directory, then publish project.json only after every input
+/// has been copied. A failed import must not expose a partially built project.
+pub(crate) fn create_project_with_assets(
+    paths: &AppPaths,
+    mut project: DirectorProject,
+    prepare: impl FnOnce(
+        &mut DirectorProject,
+        &dyn Fn(&Path) -> AppResult<(String, String)>,
+    ) -> AppResult<()>,
+) -> AppResult<DirectorProject> {
+    let dir = project_dir(paths, &project.id)?;
+    let lock = project_lock(&project.id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(&paths.projects_dir)?;
+    fs::create_dir(&dir)?;
+    let assets = dir.join("assets");
+    let result = prepare(&mut project, &|src| copy_project_file(paths, &assets, src))
+        .and_then(|()| save_project_locked(paths, project));
+    if result.is_err() && !dir.join("project.json").exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    result
 }
 
 /// 将用户选择的本地文件复制落盘到项目 assets 目录，返回相对路径（绝不存 base64）
@@ -361,11 +434,15 @@ pub fn import_file_into_project(
     src_path: &Path,
     subdir: &str,
 ) -> AppResult<(String, String)> {
+    let dir = ensure_project_exists(paths, project_id)?.join(subdir);
+    copy_project_file(paths, &dir, src_path)
+}
+
+fn copy_project_file(paths: &AppPaths, dir: &Path, src_path: &Path) -> AppResult<(String, String)> {
     if !src_path.is_file() {
         return Err(AppError::msg("所选文件不存在"));
     }
-    let dir = project_dir(paths, project_id)?.join(subdir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir)?;
 
     let orig_name = src_path
         .file_name()
@@ -376,7 +453,7 @@ pub fn import_file_into_project(
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s.len() <= 10)
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or_else(|| "bin".to_string());
 
     let stem_safe: String = src_path
@@ -417,7 +494,7 @@ pub fn save_raw_png_into_project(
     prefix: &str,
     png_bytes: &[u8],
 ) -> AppResult<String> {
-    let dir = project_dir(paths, project_id)?.join(subdir);
+    let dir = ensure_project_exists(paths, project_id)?.join(subdir);
     fs::create_dir_all(&dir)?;
     let uid = &Uuid::new_v4().simple().to_string()[..10];
     let dest = dir.join(format!("{prefix}_{uid}.png"));
@@ -441,13 +518,46 @@ pub fn remove_project_rel_file(paths: &AppPaths, project_id: &str, rel_path: &st
     }
 }
 
+// The editor may save an older copy while a render finishes in the background.
+// Serialize read/modify/write here; take deletion has a separate explicit command.
+static EDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn merge_completed_takes(edit: &mut DirectorProject, disk: &DirectorProject) {
+    for shot in &mut edit.shots {
+        let Some(latest) = disk.shots.iter().find(|s| s.id == shot.id) else { continue };
+        let mut new = latest.takes.iter()
+            .filter(|t| !shot.takes.iter().any(|x| x.id == t.id))
+            .cloned().collect::<Vec<_>>();
+        if new.is_empty() { continue }
+        if shot.active_take_id.is_none() {
+            shot.active_take_id = latest.active_take_id.clone();
+            shot.trim_start_sec = latest.trim_start_sec;
+            shot.trim_end_sec = latest.trim_end_sec;
+        }
+        new.append(&mut shot.takes);
+        shot.takes = new;
+    }
+}
+
+pub fn save_editor_project(paths: &AppPaths, mut edit: DirectorProject) -> AppResult<DirectorProject> {
+    let _lock = EDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if project_json_path(paths, &edit.id)?.is_file() {
+        let latest = get_project(paths, &edit.id)?;
+        merge_completed_takes(&mut edit, &latest);
+    }
+    save_project(paths, edit)
+}
+
 pub fn register_take(
     paths: &AppPaths,
     project_id: &str,
     shot_id: &str,
     take: DirectorShotTake,
 ) -> AppResult<DirectorProject> {
-    let mut proj = get_project(paths, project_id)?;
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut proj = get_project_locked(paths, project_id)?;
     let shot = proj
         .shots
         .iter_mut()
@@ -470,7 +580,7 @@ pub fn register_take(
     }
     shot.takes.insert(0, take);
     shot.active_take_id = Some(tid);
-    save_project(paths, proj)
+    save_project_locked(paths, proj)
 }
 
 pub fn delete_take(
@@ -479,7 +589,10 @@ pub fn delete_take(
     shot_id: &str,
     take_id: &str,
 ) -> AppResult<DirectorProject> {
-    let mut proj = get_project(paths, project_id)?;
+    validate_project_id(project_id)?;
+    let lock = project_lock(project_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut proj = get_project_locked(paths, project_id)?;
     let removed = {
         let shot = proj
             .shots
@@ -545,7 +658,7 @@ pub fn delete_take(
             }
         }
     }
-    save_project(paths, proj)
+    save_project_locked(paths, proj)
 }
 
 /// 遍历并可修改 `DirectorProject` 内所有相对文件路径字段（保证打包/导入/复制零遗漏）
@@ -665,7 +778,7 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
     let mut proj = get_project(paths, project_id)?;
     let own_prefix = format!("projects/{project_id}/");
 
-    // 收集并重写指向项目目录外部的相对路径文件（如快捷创作产物、跨项目素材等），确保工程包 100% 自包含
+    // 收集并重写指向项目目录外部的相对路径文件（仅限 projects/ 与 outputs/，严禁打包 data/ 等敏感文件）
     let mut external_bundles: BTreeMap<String, PathBuf> = BTreeMap::new(); // zip_rel -> abs_src
     let mut ext_path_map: BTreeMap<String, String> = BTreeMap::new(); // orig_norm -> bundled_rel
     visit_project_rel_paths_mut(&mut proj, |p| {
@@ -681,8 +794,9 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
             *p = mapped.clone();
             return;
         }
-        let Ok(abs) = paths.resolve_safe_rel_path(&norm) else {
-            *p = norm;
+        let Ok(abs) = paths.resolve_safe_rel_path_in(&norm, &["projects/", "outputs/"]) else {
+            // 禁止在工程包中携带 data/config.json 等敏感相对路径
+            p.clear();
             return;
         };
         if !abs.is_file() {
@@ -711,6 +825,9 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
         *p = new_rel;
     });
 
+    if let Some(parent) = out_zip.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let file = File::create(out_zip)?;
     let mut zip = ZipWriter::new(file);
     let mut added_entries: HashSet<String> = HashSet::new();
@@ -724,7 +841,7 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
     zip.write_all(json_bytes.as_bytes())?;
     added_entries.insert("project.json".to_string());
 
-    // 2. 递归打包项目目录内所有有效文件（跳过 project.json 与 *.tmp）
+    // 2. 递归打包项目目录内所有有效文件（跳过符号链接、project.json 与 *.tmp）
     fn walk_and_add(
         base: &Path,
         cur: &Path,
@@ -733,15 +850,19 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
     ) -> AppResult<()> {
         for entry in fs::read_dir(cur)? {
             let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
             let rel = p
                 .strip_prefix(base)
                 .map_err(|_| AppError::msg("打包路径计算失败"))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if p.is_dir() {
+            if ft.is_dir() {
                 walk_and_add(base, &p, zip, added)?;
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 if rel == "project.json" || rel.ends_with(".tmp") || !added.insert(rel.clone()) {
                     continue;
                 }
@@ -814,65 +935,193 @@ pub fn export_project_pack(paths: &AppPaths, project_id: &str, out_zip: &Path) -
     Ok(())
 }
 
+const MAX_PROJECT_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PACK_ENTRIES: usize = 5_000;
+const MAX_PACK_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+const MAX_REFMOD_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
+
+fn sanitize_zip_entry_path(raw: &str) -> Option<(String, PathBuf)> {
+    let norm = raw.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains(':') || trimmed.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut rel_buf = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.contains('\0') {
+                    return None;
+                }
+                parts.push(s.to_string());
+                rel_buf.push(seg);
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some((parts.join("/"), rel_buf))
+}
+
+fn is_allowed_refmod_pack_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".safetensors")
+        || low.ends_with(".meta.json")
+        || low.ends_with(".thumb.jpg")
+        || low.ends_with(".thumb.jpeg")
+        || low.ends_with(".thumb.png")
+        || low.ends_with(".thumb.webp")
+}
+
+fn copy_bounded<R: Read, W: Write>(reader: &mut R, writer: &mut W, max_bytes: u64) -> AppResult<u64> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let written = std::io::copy(&mut limited, writer)?;
+    if written > max_bytes {
+        return Err(AppError::msg("工程包解压内容超过安全大小上限，已中止导入"));
+    }
+    Ok(written)
+}
+
 /// 导入 .mmxpack.zip 工程包，自动分配全新项目 ID、结构化重写全量路径并恢复随包 RefMod 角色卡
 pub fn import_project_pack(paths: &AppPaths, zip_path: &Path) -> AppResult<DirectorProject> {
+    import_project_pack_with_limits(
+        paths,
+        zip_path,
+        MAX_PROJECT_JSON_BYTES,
+        MAX_PACK_ENTRIES,
+        MAX_PACK_TOTAL_BYTES,
+        MAX_REFMOD_IMPORT_BYTES,
+    )
+}
+
+fn import_project_pack_with_limits(
+    paths: &AppPaths,
+    zip_path: &Path,
+    max_json_bytes: u64,
+    max_entries: usize,
+    max_total_bytes: u64,
+    max_refmod_bytes: u64,
+) -> AppResult<DirectorProject> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
+    if archive.len() > max_entries {
+        return Err(AppError::msg(format!(
+            "工程包内文件数量过多（超过上限 {max_entries}）"
+        )));
+    }
 
-    let new_id = format!("proj_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let dest_dir = project_dir(paths, &new_id)?;
-    fs::create_dir_all(&dest_dir)?;
-
+    // 1. 先解析并校验 project.json（有界读取），验证通过前绝不向磁盘写入任何文件（含 models/refmods/）
     let mut raw_project_json = String::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().replace('\\', "/");
-        if name.contains("..") || name.starts_with('/') || name.contains(':') {
-            continue;
-        }
-        if name == "project.json" {
-            entry.read_to_string(&mut raw_project_json)?;
-            continue;
-        }
-        // 随包 RefMod 角色固定卡恢复到 models/refmods/（若本机已有同名角色卡则不覆盖）
-        if let Some(rm_file) = name.strip_prefix("refmods/") {
-            if !entry.is_dir() && !rm_file.is_empty() && !rm_file.contains('/') {
-                let rm_dir = paths.models_dir.join("refmods");
-                fs::create_dir_all(&rm_dir)?;
-                let rm_target = rm_dir.join(rm_file);
-                if !rm_target.exists() {
-                    let mut out = File::create(&rm_target)?;
-                    std::io::copy(&mut entry, &mut out)?;
-                }
-            }
-            continue;
-        }
-        let target = dest_dir.join(&name);
-        if entry.is_dir() {
-            fs::create_dir_all(&target)?;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = File::create(&target)?;
-            std::io::copy(&mut entry, &mut out)?;
+        let Some((norm, _)) = sanitize_zip_entry_path(entry.name()) else {
+            return Err(AppError::msg(format!(
+                "工程包包含非法路径条目: {}",
+                entry.name()
+            )));
+        };
+        if norm == "project.json" && !entry.is_dir() {
+            let mut buf = Vec::new();
+            copy_bounded(&mut entry, &mut buf, max_json_bytes)?;
+            raw_project_json =
+                String::from_utf8(buf).map_err(|_| AppError::msg("project.json 编码无效"))?;
+            break;
         }
     }
 
     if raw_project_json.is_empty() {
-        let _ = fs::remove_dir_all(&dest_dir);
         return Err(AppError::msg("工程包缺少 project.json"));
     }
 
-    let mut proj: DirectorProject = match serde_json::from_str(&raw_project_json) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dest_dir);
-            return Err(AppError::from(e));
+    let mut proj: DirectorProject = serde_json::from_str(&raw_project_json)?;
+    let new_id = format!("proj_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let dest_dir = project_dir(paths, &new_id)?;
+    fs::create_dir_all(&dest_dir)?;
+
+    let mut created_refmods: Vec<PathBuf> = Vec::new();
+    let extract_res: AppResult<()> = (|| {
+        let mut total_written: u64 = raw_project_json.len() as u64;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some((norm, rel_buf)) = sanitize_zip_entry_path(entry.name()) else {
+                return Err(AppError::msg(format!(
+                    "工程包包含非法路径条目: {}",
+                    entry.name()
+                )));
+            };
+            if norm == "project.json" {
+                continue;
+            }
+            // 随包 RefMod 角色固定卡恢复到 models/refmods/（白名单后缀 + 体积上限 + 失败自动回滚）
+            if let Some(rm_file) = norm.strip_prefix("refmods/") {
+                if !entry.is_dir() {
+                    if !is_allowed_refmod_pack_filename(rm_file) {
+                        return Err(AppError::msg(format!(
+                            "工程包 refmods 目录包含不允许的文件类型: {rm_file}"
+                        )));
+                    }
+                    let rm_dir = crate::tela::refmod::writable_refmods(paths)?;
+                    let rm_target = rm_dir.join(rm_file);
+                    if !rm_target.exists() {
+                        let remaining = max_total_bytes.saturating_sub(total_written);
+                        let cap = max_refmod_bytes.min(remaining);
+                        let mut out = File::create_new(&rm_target)?;
+                        created_refmods.push(rm_target.clone());
+                        let n = copy_bounded(&mut entry, &mut out, cap)?;
+                        total_written = total_written.saturating_add(n);
+                    }
+                }
+                continue;
+            }
+            let target = dest_dir.join(&rel_buf);
+            if entry.is_dir() {
+                fs::create_dir_all(&target)?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let remaining = max_total_bytes.saturating_sub(total_written);
+                let mut out = File::create(&target)?;
+                let n = copy_bounded(&mut entry, &mut out, remaining)?;
+                total_written = total_written.saturating_add(n);
+            }
         }
-    };
+        Ok(())
+    })();
+
+    if let Err(e) = extract_res {
+        let _ = fs::remove_dir_all(&dest_dir);
+        for rm in created_refmods {
+            let _ = fs::remove_file(rm);
+        }
+        return Err(e);
+    }
+
     let old_id = proj.id.clone();
     rewrite_project_rel_paths(&mut proj, &old_id, &new_id);
+    // 清理未指向本项目目录的不可信路径（防止恶意工程包夹带 data/config.json 或跨项目引用）
+    let new_prefix = format!("projects/{new_id}/");
+    visit_project_rel_paths_mut(&mut proj, |p| {
+        let norm = p.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return;
+        }
+        if !norm.starts_with(&new_prefix)
+            || paths
+                .resolve_safe_rel_path_in(&norm, &[new_prefix.as_str()])
+                .is_err()
+        {
+            p.clear();
+        }
+    });
     proj.id = new_id;
     save_project(paths, proj)
 }
@@ -880,10 +1129,57 @@ pub fn import_project_pack(paths: &AppPaths, zip_path: &Path) -> AppResult<Direc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_project_assets_are_published_together_or_rolled_back() {
+        let paths = crate::paths::tests::make_test_paths("new_assets");
+        fs::create_dir_all(&paths.root_dir).unwrap();
+        let src = paths.root_dir.join("音轨.wav");
+        fs::write(&src, b"sample").unwrap();
+        let fresh = build_default_project(None, Some("blank"), None);
+        let id = fresh.id.clone();
+        let dir = project_dir(&paths, &id).unwrap();
+        assert!(import_file_into_project(&paths, &id, &src, "assets").is_err());
+        let failed = create_project_with_assets(&paths, fresh.clone(), |_, import| {
+            import(&src)?;
+            assert!(list_projects(&paths)?.is_empty());
+            import(&paths.root_dir.join("missing.png"))?;
+            Ok(())
+        });
+        assert!(failed.is_err() && !dir.exists());
+        let saved = create_project_with_assets(&paths, fresh.clone(), |p, import| {
+            let (rel, _) = import(&src)?;
+            p.description = rel;
+            Ok(())
+        }).unwrap();
+        assert!(create_project_with_assets(&paths, fresh, |_, _| Ok(())).is_err());
+        assert_eq!(get_project(&paths, &id).unwrap().description, saved.description);
+        assert_eq!(fs::read(paths.root_dir.join(saved.description)).unwrap(), b"sample");
+        fs::remove_dir_all(&paths.root_dir).unwrap();
+    }
     use crate::project::types::{
         DirectorAsset, DirectorAudioClip, DirectorMediaRef, DirectorRemakePin, DirectorShotLora,
         DirectorSourceClip,
     };
+
+    #[test]
+    fn queue_editor_preserves_new_take_and_pending_edits() {
+        let mut latest = build_default_project(None, None, None);
+        let mut edit = latest.clone();
+        edit.shots[0].prompt = "edited while rendering".into();
+        latest.shots[0].takes.push(DirectorShotTake {
+            id: "new".into(), rel_path: "takes/test.mp4".into(), thumb_rel_path: None,
+            seed: None, preset: None, model: None, duration_sec: None, width: None,
+            height: None, wall_ms: None, created_at: 1, starred: false,
+            source_rel_path: None, source_take_id: None, compare_kind: None,
+        });
+        latest.shots[0].active_take_id = Some("new".into());
+        merge_completed_takes(&mut edit, &latest);
+        merge_completed_takes(&mut edit, &latest);
+        assert_eq!(edit.shots[0].takes.len(), 1);
+        assert_eq!(edit.shots[0].active_take_id.as_deref(), Some("new"));
+        assert_eq!(edit.shots[0].prompt, "edited while rendering");
+    }
 
     #[test]
     fn test_project_pack_export_import_roundtrip_all_fields_and_external_refs() {
@@ -1135,6 +1431,174 @@ mod tests {
             .models_dir
             .join("refmods/hero_card.thumb.jpg")
             .is_file());
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_import_pack_blocks_zip_slip_zip_bomb_bad_refmod_and_secret_exfiltration() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "tela_pack_sec_{}",
+            &Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let data_dir = tmp_root.join("data");
+        let paths = AppPaths {
+            portable: true,
+            root_dir: tmp_root.clone(),
+            models_dir: tmp_root.join("models"),
+            projects_dir: tmp_root.join("projects"),
+            outputs_dir: tmp_root.join("outputs"),
+            cache_dir: data_dir.join("cache"),
+            spill_dir: data_dir.join("spill"),
+            live_preview_dir: data_dir.join("live_preview"),
+            logs_dir: data_dir.join("logs"),
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            tela_runtime_dir: tmp_root.join("runtime/tela"),
+            tela_bin: tmp_root.join("runtime/tela/bin/tela"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        };
+        paths.ensure_dirs().unwrap();
+        fs::write(&paths.config_path, r#"{"mcp":{"token":"secret_tok"}}"#).unwrap();
+
+        // 1. zip-slip 路径穿越必须拒绝，且不能提前落盘 refmods
+        let slip_zip = tmp_root.join("slip.zip");
+        {
+            let f = File::create(&slip_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("refmods/sneaky.safetensors", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(import_project_pack(&paths, &slip_zip).is_err());
+        assert!(!paths.models_dir.join("refmods/sneaky.safetensors").exists());
+
+        // 2. 不允许的 refmods 扩展名必须拒绝且清理已创建的项目目录
+        let mut sample_proj = build_default_project(Some("sec".into()), Some("blank"), None);
+        sample_proj.shots[0].start_frame = Some(DirectorMediaRef {
+            rel_path: "data/config.json".into(),
+            original_name: None,
+            width: None,
+            height: None,
+            duration_sec: None,
+        });
+        let sample_json = serde_json::to_string(&sample_proj).unwrap();
+
+        let bad_rm_zip = tmp_root.join("bad_rm.zip");
+        {
+            let f = File::create(&bad_rm_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("project.json", opts).unwrap();
+            zw.write_all(sample_json.as_bytes()).unwrap();
+            zw.start_file("refmods/evil.sh", opts).unwrap();
+            zw.write_all(b"#!/bin/sh").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(import_project_pack(&paths, &bad_rm_zip).is_err());
+        assert!(!paths.models_dir.join("refmods/evil.sh").exists());
+
+        // 3. zip 炸弹 / 超出体积上限必须拒绝
+        let bomb_zip = tmp_root.join("bomb.zip");
+        {
+            let f = File::create(&bomb_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("project.json", opts).unwrap();
+            zw.write_all(sample_json.as_bytes()).unwrap();
+            zw.start_file("assets/big.bin", opts).unwrap();
+            zw.write_all(&vec![0u8; 4096]).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(import_project_pack_with_limits(&paths, &bomb_zip, 1024 * 1024, 100, 1024, 1024).is_err());
+
+        // 4. 恶意工程包夹带 data/config.json 引用，导入时必须剥离，再导出绝不能把 config.json 打入包内
+        let secret_zip = tmp_root.join("secret_ref.zip");
+        {
+            let f = File::create(&secret_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("project.json", opts).unwrap();
+            zw.write_all(sample_json.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let imported = import_project_pack(&paths, &secret_zip).unwrap();
+        assert_eq!(
+            imported.shots[0].start_frame.as_ref().unwrap().rel_path,
+            "",
+            "untrusted data/config.json rel_path must be stripped on import"
+        );
+
+        // 即使直接落盘带 data/config.json 的工程，导出也不得打包 data/ 目录下的敏感文件
+        let mut dirty = imported;
+        dirty.shots[0].start_frame = Some(DirectorMediaRef {
+            rel_path: "data/config.json".into(),
+            original_name: None,
+            width: None,
+            height: None,
+            duration_sec: None,
+        });
+        let dirty = save_project(&paths, dirty).unwrap();
+        let re_export = tmp_root.join("re_export.zip");
+        export_project_pack(&paths, &dirty.id, &re_export).unwrap();
+        let mut check_arc = ZipArchive::new(File::open(&re_export).unwrap()).unwrap();
+        for i in 0..check_arc.len() {
+            let name = check_arc.by_index(i).unwrap().name().to_string();
+            assert!(!name.contains("config.json"), "config.json must never be exported into pack");
+        }
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_concurrent_project_saves_are_atomic() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "tela_proj_conc_{}",
+            &Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let data_dir = tmp_root.join("data");
+        let paths = Arc::new(AppPaths {
+            portable: true,
+            root_dir: tmp_root.clone(),
+            models_dir: tmp_root.join("models"),
+            projects_dir: tmp_root.join("projects"),
+            outputs_dir: tmp_root.join("outputs"),
+            cache_dir: data_dir.join("cache"),
+            spill_dir: data_dir.join("spill"),
+            live_preview_dir: data_dir.join("live_preview"),
+            logs_dir: data_dir.join("logs"),
+            config_path: data_dir.join("config.json"),
+            data_dir,
+            tela_runtime_dir: tmp_root.join("runtime/tela"),
+            tela_bin: tmp_root.join("runtime/tela/bin/tela"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            ffprobe_bin: PathBuf::from("ffprobe"),
+        });
+        paths.ensure_dirs().unwrap();
+        let proj = create_project(&paths, Some("并发测试".into()), Some("blank"), None).unwrap();
+        let pid = proj.id.clone();
+
+        let mut handles = Vec::new();
+        for t in 0..6 {
+            let p = paths.clone();
+            let id = pid.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5 {
+                    let mut cur = get_project(&p, &id).unwrap();
+                    cur.description = format!("t{t}_i{i}");
+                    save_project(&p, cur).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_proj = get_project(&paths, &pid).unwrap();
+        assert_eq!(final_proj.id, pid);
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

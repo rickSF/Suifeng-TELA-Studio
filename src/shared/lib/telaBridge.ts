@@ -1,3 +1,5 @@
+import { queueFiles } from '@/shared/lib/queueFiles'
+import { computeBase, isCloud, isNativeHost, serviceFetch } from './compute'
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -47,11 +49,37 @@ export interface KitTutorial {
   tag: string
 }
 
+export interface StudioModelAsset {
+  active?: boolean
+  category: 'audio' | 'llm' | 'refmod' | 'other'
+  kind: string
+  name: string
+  files: string[]
+  bytes: number
+  ready: boolean
+  missing: string[]
+  source: 'local' | 'shared' | 'workbench'
+}
+
 export interface KitStatus {
+  modelAssets?: StudioModelAsset[]
   rootDir: string
   quarkUrl: string
   tutorials: KitTutorial[]
-  audio: { runtime: boolean; clone: boolean; asr: boolean; align: boolean; ffmpeg: boolean }
+  audio: {
+    runtime: boolean
+    clone: boolean
+    design?: boolean
+    designDir?: string
+    designRuntime?: boolean
+    cloneModels?: StudioVoiceModel[]
+    asr: boolean
+    align: boolean
+    ffmpeg: boolean
+    cloneDir?: string
+    asrDir?: string
+    alignDir?: string
+  }
   llamaReady: boolean
   h3Guides: boolean
   llamaServerPath: string | null
@@ -61,10 +89,36 @@ export interface KitStatus {
   llmDir: string
 }
 
+export interface StudioVoiceModel {
+  id: string
+  family: string
+  languages: string[]
+  options: string[]
+  referenceRequired: boolean
+}
+
+export interface StudioVoiceOptions {
+  model?: string
+  referenceText?: string
+  language?: string
+  emotionText?: string
+  emotionVector?: number[]
+  emotionAlpha?: number
+  durationScale?: number
+  seed?: number
+  randomEmotion?: boolean
+  style?: string
+}
+
 export interface StudioMediaRequest {
-  action: 'clone' | 'asr'
+  action: 'clone' | 'asr' | 'design'
+  instruction?: string
+  seed?: number
   source: string
   text?: string
+  clipStart?: number
+  clipEnd?: number
+  voice?: StudioVoiceOptions
 }
 
 export interface MvRequest {
@@ -79,6 +133,8 @@ export interface MvRequest {
 }
 
 export interface StudioMediaResult {
+  instruction?: string
+  seed?: number
   action: StudioMediaRequest['action'] | 'mv'
   createdAt: number
   file: string
@@ -99,8 +155,17 @@ export interface VideoPromptContext {
   muted?: boolean
 }
 
+export interface ImagePromptContext {
+  mode: 'generate' | 'edit' | 'facefix' | 'inpaint' | 'dub'
+  source?: string | null
+  refs: string[]
+  mask?: string | null
+  invert?: boolean
+}
+
 export interface PromptOptimizeRequest {
   video?: VideoPromptContext
+  image?: ImagePromptContext
   prompt: string
   action?: 'expand' | 'polish' | 'translate'
   language?: 'en' | 'zh'
@@ -108,6 +173,7 @@ export interface PromptOptimizeRequest {
 }
 
 export interface PromptOptimizeResponse {
+  imageCount?: number
   text: string
   model: string
   elapsedMs: number
@@ -117,17 +183,11 @@ let mediaBaseUrl = ''
 let mediaToken = ''
 
 export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean(
-      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ ||
-        (window as unknown as Record<string, unknown>).__TAURI__
-    )
-  )
+  return isNativeHost() && !isCloud()
 }
 
 export function configureMediaServer(baseUrl: string, token: string) {
-  mediaBaseUrl = baseUrl
+  mediaBaseUrl = computeBase() || baseUrl
   mediaToken = token
 }
 
@@ -261,6 +321,7 @@ const LONG_RUNNING_WEB_CMDS = new Set([
   'export_project_pack',
   'import_project_pack',
   'create_refmod',
+  'run_creative_tool',
   'quick_run_video',
   'quick_run_image',
   'quick_upscale_video',
@@ -288,28 +349,33 @@ function notifyAuthRequiredIfNeeded(resp: Response, parsed: unknown) {
     'code' in parsed &&
     (parsed as { code?: unknown }).code === 'AUTH_REQUIRED'
   ) {
-    window.dispatchEvent(new CustomEvent('tela-auth-required'))
+    resetSseConnection()
+    window.dispatchEvent(new CustomEvent(isCloud() ? 'studio-connect' : 'tela-auth-required'))
   }
 }
 
-async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
+async function awaitWebAsyncTask<T>(taskId: string, cmd: string): Promise<T> {
   ensureSseConnected()
   return new Promise<T>((resolve, reject) => {
     let settled = false
     let unlisten: UnlistenFn | null = null
+    let firstPollTimer: ReturnType<typeof setTimeout> | null = null
     let pollTimer: ReturnType<typeof setInterval> | null = null
 
     const finish = (ok: boolean, val: unknown) => {
       if (settled) return
       settled = true
+      if (firstPollTimer) clearTimeout(firstPollTimer)
       if (pollTimer) clearInterval(pollTimer)
       if (unlisten) unlisten()
       if (ok) resolve(val as T)
       else reject(new Error(typeof val === 'string' && val ? val : '任务执行失败'))
     }
 
+    const matches = (p: WebTaskStatusPayload) => p?.taskId === taskId && p.cmd === cmd
     const handleTaskPayload = (p: WebTaskStatusPayload) => {
-      if (!p || p.taskId !== taskId) return
+      // SSE is shared between jobs. Only the requested command and ID can settle this promise.
+      if (!matches(p)) return
       if (p.status === 'succeeded') {
         finish(true, p.result ?? null)
       } else if (p.status === 'failed') {
@@ -317,21 +383,35 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
       }
     }
 
+    let polling = false
     const pollOnce = async () => {
-      if (settled) return
+      if (settled || polling) return
+      polling = true
       try {
-        const resp = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
-          credentials: 'same-origin'
+        const resp = await serviceFetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+          credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(7500)
         })
+        if (resp.status === 401 && !settled) {
+          resetSseConnection()
+          window.dispatchEvent(new CustomEvent(isCloud() ? 'studio-connect' : 'tela-auth-required'))
+          finish(false, '登录状态已失效，请重新连接并核对历史，避免重复提交。')
+          return
+        }
         if (resp.status === 404) {
-          finish(false, '后台任务状态已丢失，请刷新页面查看结果')
+          finish(false, '后台任务状态已丢失，请先查看生成历史或工程列表，避免重复提交。')
           return
         }
         if (!resp.ok) return
         const data = (await resp.json()) as WebTaskStatusPayload
+        if (!matches(data) || !['running', 'succeeded', 'failed'].includes(data.status)) {
+          finish(false, '无法确认返回的任务编号、命令或状态，请先核对生成历史。')
+          return
+        }
         handleTaskPayload(data)
       } catch {
         // transient network hiccup; keep polling until next tick
+      } finally {
+        polling = false
       }
     }
 
@@ -343,26 +423,60 @@ async function awaitWebAsyncTask<T>(taskId: string): Promise<T> {
     )
 
     // 立即小延迟后首轮兜底查询，防止极快任务在 SSE 订阅前已结束
-    setTimeout(() => void pollOnce(), 350)
+    firstPollTimer = setTimeout(() => void pollOnce(), 350)
     pollTimer = setInterval(() => void pollOnce(), 2500)
   })
 }
 
-async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+// A gateway can lose a 202 after acceptance. Only look up this ID, never replay a POST.
+export async function recoverSubmission<T>(requestId: string, cmd: string): Promise<T> {
+  if (typeof requestId !== 'string' || !/^(?:[0-9a-f]{32}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.test(requestId)) {
+    throw new Error('无法确认上一次的任务编号，请核对生成历史。')
+  }
+  const taskId = 'wt_' + requestId.replaceAll('-', '')
+  const msg = `未确认提交结果。请先在「云端算力」和生成历史核对任务 ${requestId.slice(0, 8)}，避免重复提交。`
+  let task: WebTaskStatusPayload
+  try {
+    const resp = await serviceFetch('/api/tasks/' + taskId, { cache: 'no-store', signal: AbortSignal.timeout(7500) })
+    if (resp.status === 401) {
+      resetSseConnection()
+      window.dispatchEvent(new Event(isCloud() ? 'studio-connect' : 'tela-auth-required'))
+    }
+    if (!resp.ok) throw new Error(msg)
+    task = await resp.json()
+  } catch { throw new Error(msg) }
+  if (task?.taskId !== taskId || task.cmd !== cmd) throw new Error(msg)
+  if (task.status === 'succeeded') return (task.result ?? null) as T
+  if (task.status === 'failed') throw new Error(task.error || '任务执行失败')
+  if (task.status !== 'running') throw new Error(msg)
+  return awaitWebAsyncTask<T>(taskId, cmd)
+}
+
+async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>, queuedId?: string): Promise<T> {
   if (isTauriRuntime()) {
     return tauriInvoke<T>(cmd, args)
   }
   const useAsync = LONG_RUNNING_WEB_CMDS.has(cmd)
+  const requestId = useAsync ? (queuedId ?? (isCloud() ? crypto.randomUUID() : '')) : ''
   const url = useAsync
-    ? `/api/invoke/${encodeURIComponent(cmd)}?async=1`
+    ? `/api/invoke/${encodeURIComponent(cmd)}?async=1` + (requestId ? `&request_id=${requestId}` : '')
     : `/api/invoke/${encodeURIComponent(cmd)}`
-  const resp = await fetch(url, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(args ?? {})
-  })
-  const text = await resp.text()
+  const body = JSON.stringify(args ?? {})
+  let resp: Response
+  let text: string
+  try {
+    resp = await serviceFetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body
+    })
+    text = await resp.text()
+  } catch (error) {
+    if (requestId) return recoverSubmission<T>(requestId, cmd)
+    throw error
+  }
+  if (requestId && [502, 503, 504].includes(resp.status)) return recoverSubmission<T>(requestId, cmd)
   let parsed: unknown = null
   if (text) {
     try {
@@ -391,20 +505,44 @@ async function rpcInvoke<T>(cmd: string, args?: Record<string, unknown>): Promis
     'taskId' in parsed &&
     typeof (parsed as { taskId?: unknown }).taskId === 'string'
   ) {
-    return awaitWebAsyncTask<T>((parsed as { taskId: string }).taskId)
+    const taskId = (parsed as { taskId: string }).taskId
+    if (requestId && taskId !== 'wt_' + requestId.replaceAll('-', '')) {
+      return recoverSubmission<T>(requestId, cmd)
+    }
+    return awaitWebAsyncTask<T>(taskId, cmd)
   }
+  if (requestId && resp.status === 202) return recoverSubmission<T>(requestId, cmd)
   return parsed as T
 }
 
 // WebUI 共享 SSE 事件总线（单连接复用，断线自动重连）
 type EventHandler = (payload: unknown) => void
 let sharedEventSource: EventSource | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let reconnectDelay = 1000
 const sseListeners = new Map<string, Set<EventHandler>>()
 
 function ensureSseConnected() {
-  if (sharedEventSource || typeof EventSource === 'undefined') return
-  const es = new EventSource('/api/events')
+  if (typeof EventSource === 'undefined') return
+  if (sharedEventSource) {
+    if (sharedEventSource.readyState !== EventSource.CLOSED) return
+    sharedEventSource.close()
+    sharedEventSource = null
+  }
+  if (reconnectTimer) return
+  const es = new EventSource(computeBase() + '/api/events')
+  es.onopen = () => { reconnectDelay = 1000 }
+  es.onerror = () => {
+    if (sharedEventSource !== es || es.readyState !== EventSource.CLOSED) return
+    sharedEventSource = null
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined
+      if (sseListeners.size) ensureSseConnected()
+    }, reconnectDelay)
+    reconnectDelay = Math.min(15000, reconnectDelay * 2)
+  }
   es.addEventListener('tela', (ev) => {
+    if (sharedEventSource !== es) return
     try {
       const parsed = JSON.parse((ev as MessageEvent<string>).data) as {
         event?: string
@@ -425,10 +563,18 @@ function ensureSseConnected() {
 }
 
 export function resetSseConnection() {
+  clearTimeout(reconnectTimer)
+  reconnectTimer = undefined
+  reconnectDelay = 1000
   if (sharedEventSource) {
     sharedEventSource.close()
     sharedEventSource = null
   }
+}
+
+export function reconnectSseIfNeeded() {
+  if (isTauriRuntime() || sseListeners.size === 0) return
+  ensureSseConnected()
 }
 
 async function subscribeEvent<T>(eventName: string, cb: (payload: T) => void): Promise<UnlistenFn> {
@@ -444,7 +590,9 @@ async function subscribeEvent<T>(eventName: string, cb: (payload: T) => void): P
   }
   set.add(handler)
   return () => {
-    sseListeners.get(eventName)?.delete(handler)
+    const handlers = sseListeners.get(eventName)
+    handlers?.delete(handler)
+    if (!handlers?.size) sseListeners.delete(eventName)
   }
 }
 
@@ -455,19 +603,23 @@ export async function uploadBrowserFiles(files: FileList | File[]): Promise<stri
   for (const f of arr) {
     form.append('file', f, f.name)
   }
-  const resp = await fetch('/api/upload', {
+  const resp = await serviceFetch('/api/upload', {
     method: 'POST',
     credentials: 'same-origin',
     body: form
   })
   const data = (await resp.json().catch(() => ({}))) as {
     paths?: string[]
+    sizes?: number[]
     error?: string
     code?: string
   }
   notifyAuthRequiredIfNeeded(resp, data)
   if (!resp.ok) {
     throw new Error(data.error || `上传文件失败 (${resp.status})`)
+  }
+  if (isCloud() && (data.paths?.length !== arr.length || arr.some((f, i) => f.size !== data.sizes?.[i]))) {
+    throw new Error('上传校验未通过，未提交生成。请重新选择文件。')
   }
   return Array.isArray(data.paths) ? data.paths : []
 }
@@ -481,18 +633,31 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
     input.style.position = 'fixed'
     input.style.left = '-9999px'
     let settled = false
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
     const cleanup = () => {
+      if (focusTimer) {
+        clearTimeout(focusTimer)
+        focusTimer = null
+      }
       window.removeEventListener('focus', onWindowFocus)
+      input.removeEventListener('cancel', onCancel)
       input.remove()
     }
+    const onCancel = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve([])
+    }
     const onWindowFocus = () => {
-      setTimeout(() => {
+      if (focusTimer) clearTimeout(focusTimer)
+      focusTimer = setTimeout(() => {
         if (!settled && (!input.files || input.files.length === 0)) {
           settled = true
           cleanup()
           resolve([])
         }
-      }, 450)
+      }, 900)
     }
     input.onchange = () => {
       if (settled) return
@@ -505,6 +670,7 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
       }
       uploadBrowserFiles(files).then(resolve).catch(reject)
     }
+    input.addEventListener('cancel', onCancel)
     window.addEventListener('focus', onWindowFocus)
     document.body.appendChild(input)
     input.click()
@@ -513,16 +679,16 @@ function pickAndUploadBrowserFiles(accept: string, multiple: boolean): Promise<s
 
 export const telaApi = {
   getWebAuthStatus: async (): Promise<WebAuthStatus> => {
-    if (isTauriRuntime()) {
+    if (isTauriRuntime() || isCloud()) {
       return { authRequired: false, authenticated: true }
     }
-    const resp = await fetch('/api/auth/status', { credentials: 'same-origin' })
+    const resp = await serviceFetch('/api/auth/status', { credentials: 'same-origin' })
     if (!resp.ok) return { authRequired: false, authenticated: true }
     return (await resp.json()) as WebAuthStatus
   },
 
   webAuthLogin: async (password: string): Promise<void> => {
-    const resp = await fetch('/api/auth/login', {
+    const resp = await serviceFetch('/api/auth/login', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
@@ -533,17 +699,18 @@ export const telaApi = {
       throw new Error(data.error || '登录失败')
     }
     resetSseConnection()
+    reconnectSseIfNeeded()
   },
 
   webAuthLogout: async (): Promise<void> => {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
+    await serviceFetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {})
     resetSseConnection()
   },
 
   getWebRuntimeState: async (): Promise<WebRuntimeState | null> => {
     if (isTauriRuntime()) return null
     try {
-      const resp = await fetch('/api/runtime-state', { credentials: 'same-origin' })
+      const resp = await serviceFetch('/api/runtime-state', { credentials: 'same-origin' })
       if (!resp.ok) return null
       return (await resp.json()) as WebRuntimeState
     } catch {
@@ -611,7 +778,7 @@ export const telaApi = {
   saveShotMaskPng: (projectId: string, pngBytes: number[]) =>
     rpcInvoke<string>('save_shot_mask_png', { projectId, pngBytes }),
   removeProjectFile: (projectId: string, relPath: string) =>
-    rpcInvoke<void>('remove_project_file', { projectId, relPath }),
+    queueFiles.uses(relPath) ? Promise.resolve() : rpcInvoke<void>('remove_project_file', { projectId, relPath }),
   deleteShotTake: (projectId: string, shotId: string, takeId: string) =>
     rpcInvoke<DirectorProject>('delete_shot_take', { projectId, shotId, takeId }),
 
@@ -655,15 +822,15 @@ export const telaApi = {
   importProjectPack: (zipPath: string) =>
     rpcInvoke<DirectorProject>('import_project_pack', { zipPath }),
 
-  runDirectorShot: (projectId: string, shotId: string) =>
-    rpcInvoke<DirectorProject>('run_director_shot', { projectId, shotId }),
+  runDirectorShot: (projectId: string, shotId: string, snapshot?: DirectorProject, queuedId?: string) =>
+    rpcInvoke<DirectorProject>('run_director_shot', { projectId, shotId, snapshot }, queuedId),
   runDirectorBatch: (projectId: string, shotIds: string[]) =>
     rpcInvoke<DirectorProject>('run_director_batch', { projectId, shotIds }),
   cancelRenderJobs: () => rpcInvoke<void>('cancel_render_jobs'),
-  upscaleShotTake: (projectId: string, shotId: string, takeId: string, upscaler: string) =>
-    rpcInvoke<DirectorProject>('upscale_shot_take', { projectId, shotId, takeId, upscaler }),
-  generateWorkshopImage: (request: WorkshopImageRequest) =>
-    rpcInvoke<WorkshopImageResponse>('generate_workshop_image', { request }),
+  upscaleShotTake: (projectId: string, shotId: string, takeId: string, upscaler: string, queuedId?: string) =>
+    rpcInvoke<DirectorProject>('upscale_shot_take', { projectId, shotId, takeId, upscaler }, queuedId),
+  generateWorkshopImage: (request: WorkshopImageRequest, queuedId?: string) =>
+    rpcInvoke<WorkshopImageResponse>('generate_workshop_image', { request }, queuedId),
 
   createRefmod: (name: string, refRelPaths: string[], description?: string) =>
     rpcInvoke<string>('create_refmod', { name, refRelPaths, description: description || null }),
@@ -687,7 +854,7 @@ export const telaApi = {
     rpcInvoke<ServerDirListing>('browse_server_dir', { path: path || null }),
   readLicenseNotices: () => rpcInvoke<LicenseBundle>('read_license_notices'),
   openExternalUrl: async (url: string) => {
-    if (isTauriRuntime()) {
+    if (isNativeHost()) {
       try {
         await tauriOpenUrl(url)
         return
@@ -796,7 +963,11 @@ export const telaApi = {
 
   openLocalPath: async (path: string) => {
     if (!isTauriRuntime()) {
-      if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
+      if (
+        /\.(mp4|mov|mkv|webm|avi|png|jpg|jpeg|webp|bmp|gif|wav|mp3|flac|aac|m4a|ogg|zip|json)$/i.test(
+          path.trim()
+        )
+      ) {
         triggerBrowserDownload(path)
       } else {
         await copyTextToClipboard(path)
@@ -807,7 +978,11 @@ export const telaApi = {
   },
   revealLocalPath: async (path: string) => {
     if (!isTauriRuntime()) {
-      if (/\.(mp4|mov|webm|png|jpg|jpeg|webp|wav|mp3|zip)$/i.test(path.trim())) {
+      if (
+        /\.(mp4|mov|mkv|webm|avi|png|jpg|jpeg|webp|bmp|gif|wav|mp3|flac|aac|m4a|ogg|zip|json)$/i.test(
+          path.trim()
+        )
+      ) {
         triggerBrowserDownload(path)
       } else {
         await copyTextToClipboard(path)
@@ -827,14 +1002,17 @@ export const telaApi = {
   listQuickOutputs: () => rpcInvoke<QuickOutputItem[]>('list_quick_outputs'),
   deleteQuickOutput: (itemId: string) => rpcInvoke<void>('delete_quick_output', { itemId }),
   stageQuickInput: (sourcePath: string) => rpcInvoke<string>('stage_quick_input', { sourcePath }),
-  quickRunVideo: (request: QuickVideoRequest) =>
-    rpcInvoke<QuickOutputItem>('quick_run_video', { request }),
-  quickRunImage: (request: QuickImageRequest) =>
-    rpcInvoke<QuickOutputItem>('quick_run_image', { request }),
+  runCreativeTool: (request: unknown, queuedId?: string) =>
+    rpcInvoke<QuickOutputItem | { cardName: string }>('run_creative_tool', { request }, queuedId),
+  quickRunVideo: (request: QuickVideoRequest, queuedId?: string) =>
+    rpcInvoke<QuickOutputItem>('quick_run_video', { request }, queuedId),
+  quickRunImage: (request: QuickImageRequest, queuedId?: string) =>
+    rpcInvoke<QuickOutputItem>('quick_run_image', { request }, queuedId),
   quickUpscaleVideo: (
     sourcePath: string,
     upscaler: string,
-    options?: QuickUpscaleOptions
+    options?: QuickUpscaleOptions,
+    queuedId?: string
   ) =>
     rpcInvoke<QuickOutputItem>('quick_upscale_video', {
       sourcePath,
@@ -842,7 +1020,7 @@ export const telaApi = {
       prompt: options?.prompt ?? null,
       denoise: options?.denoise ?? null,
       options: options ?? null
-    }),
+    }, queuedId),
   promoteQuickToProject: (itemId: string) =>
     rpcInvoke<DirectorProject>('promote_quick_to_project', { itemId }),
 
@@ -868,6 +1046,7 @@ export const telaApi = {
       action: request.action ?? 'expand',
       language: request.language ?? 'en',
       kind: request.kind ?? 'video',
-      video: request.video
+      video: request.video,
+      image: request.image
     })
 }

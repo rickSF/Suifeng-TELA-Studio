@@ -21,6 +21,9 @@ use crate::web::WebServerState;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WebTaskRecord {
+    // In-memory deduplication only. Never send the prompt fingerprint to clients.
+    #[serde(skip)]
+    pub request_digest: [u8; 32],
     pub task_id: String,
     pub cmd: String,
     pub status: String, // "running" | "succeeded" | "failed"
@@ -40,6 +43,8 @@ pub(super) fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_RETAINED_WEB_TASKS: usize = 256;
+
 pub(super) async fn prune_old_tasks(tasks: &RwLock<HashMap<String, WebTaskRecord>>) {
     let now = now_epoch_ms();
     let mut guard = tasks.write().await;
@@ -53,6 +58,19 @@ pub(super) async fn prune_old_tasks(tasks: &RwLock<HashMap<String, WebTaskRecord
                 .map(|t| now.saturating_sub(t) < 15 * 60 * 1000)
                 .unwrap_or(true)
     });
+    // 若 15 分钟内堆积过多已完成任务，按完成时间从早到晚裁剪，永不淘汰仍在运行的任务
+    if guard.len() > MAX_RETAINED_WEB_TASKS {
+        let mut finished: Vec<(String, u64)> = guard
+            .iter()
+            .filter(|(_, rec)| rec.status != "running")
+            .map(|(k, rec)| (k.clone(), rec.finished_at.unwrap_or(rec.created_at)))
+            .collect();
+        finished.sort_by_key(|(_, ts)| *ts);
+        let to_drop = guard.len().saturating_sub(MAX_RETAINED_WEB_TASKS);
+        for (k, _) in finished.into_iter().take(to_drop) {
+            guard.remove(&k);
+        }
+    }
 }
 
 pub(super) fn spawn_runtime_event_tracker(state: Arc<WebServerState>) {
@@ -81,9 +99,10 @@ pub(super) fn spawn_runtime_event_tracker(state: Arc<WebServerState>) {
                                     .write()
                                     .await
                                     .insert(shot_id.clone(), msg.payload.clone());
-                                if status == "completed" {
+                                if matches!(status, "completed" | "failed") {
                                     let st = state.clone();
                                     let sid = shot_id.clone();
+                                    let end_status = status.to_string();
                                     tokio::spawn(async move {
                                         tokio::time::sleep(Duration::from_secs(4)).await;
                                         let mut guard = st.live_jobs.write().await;
@@ -91,7 +110,7 @@ pub(super) fn spawn_runtime_event_tracker(state: Arc<WebServerState>) {
                                             .get(&sid)
                                             .and_then(|v| v.get("status"))
                                             .and_then(|v| v.as_str())
-                                            == Some("completed")
+                                            == Some(end_status.as_str())
                                         {
                                             guard.remove(&sid);
                                         }
@@ -149,7 +168,6 @@ pub(super) async fn handle_health(State(state): State<Arc<WebServerState>>) -> i
     Json(json!({
         "status": "ok",
         "service": "tela-studio-web",
-        "rootDir": state.app.paths.root_dir.to_string_lossy(),
         "engineRunning": engine.running,
         "engineReady": engine.ready,
         "mcpEnabled": mcp_enabled,

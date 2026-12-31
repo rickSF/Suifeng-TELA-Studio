@@ -28,5 +28,6 @@ pub fn silent_tokio_cmd(bin: impl AsRef<OsStr>) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(bin);
     hide_window_tokio(&mut cmd);
     cmd.stdin(Stdio::null());
+    cmd.kill_on_drop(true);
     cmd
 }

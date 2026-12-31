@@ -1,0 +1,862 @@
+diff --git a/src-tauri/src/web/auth.rs b/src-tauri/src/web/auth.rs
+--- a/src-tauri/src/web/auth.rs
++++ b/src-tauri/src/web/auth.rs
+@@ -20,6 +20,8 @@
+ use crate::mcp::access::{constant_time_eq_secret, verify_bearer_token, McpAccessMode};
+ use crate::paths::atomic_write_string_private;
+ use crate::web::WebServerState;
++
++pub(super) mod chenyu;
+ 
+ const WEB_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+ const MAX_WEB_SESSIONS: usize = 128;
+@@ -220,30 +222,16 @@
+     };
+ 
+     let client_key = login_client_key(&headers, Some(remote_addr));
+-    let now_inst = Instant::now();
+-    {
+-        let mut limiter = state.login_failures.lock().await;
+-        limiter.retain(|_, list| {
+-            list.retain(|ts| now_inst.saturating_duration_since(*ts) < LOGIN_WINDOW);
+-            !list.is_empty()
+-        });
+-        let per_key = limiter.get(&client_key).map(Vec::len).unwrap_or(0);
+-        let global_total: usize = limiter.values().map(Vec::len).sum();
+-        if per_key >= LOGIN_MAX_FAILURES_PER_KEY || global_total >= LOGIN_MAX_FAILURES_GLOBAL {
+-            return (
+-                StatusCode::TOO_MANY_REQUESTS,
+-                Json(json!({ "error": "登录失败次数过多，请 5 分钟后再试" })),
+-            )
+-                .into_response();
+-        }
++    if login_limited(&state, &client_key).await {
++        return (
++            StatusCode::TOO_MANY_REQUESTS,
++            Json(json!({ "error": "登录失败次数过多，请 5 分钟后再试" })),
++        )
++            .into_response();
+     }
+ 
+     if !constant_time_eq_secret(req.password.trim(), expected) {
+-        let mut limiter = state.login_failures.lock().await;
+-        if limiter.len() > 1024 {
+-            limiter.clear();
+-        }
+-        limiter.entry(client_key).or_default().push(now_inst);
++        record_login_failure(&state, client_key).await;
+         return (
+             StatusCode::UNAUTHORIZED,
+             Json(json!({ "error": "访问密码不正确" })),
+@@ -252,14 +240,41 @@
+     }
+ 
+     state.login_failures.lock().await.remove(&client_key);
+-
++    issue_session(&state, &headers, false).await
++}
++
++// Both credential types use the same per-client and global failure windows.
++async fn login_limited(state: &WebServerState, client_key: &str) -> bool {
++    let now = Instant::now();
++    let mut limiter = state.login_failures.lock().await;
++    limiter.retain(|_, list| {
++        list.retain(|ts| now.saturating_duration_since(*ts) < LOGIN_WINDOW);
++        !list.is_empty()
++    });
++    let per_key = limiter.get(client_key).map(Vec::len).unwrap_or(0);
++    let global_total: usize = limiter.values().map(Vec::len).sum();
++    per_key >= LOGIN_MAX_FAILURES_PER_KEY || global_total >= LOGIN_MAX_FAILURES_GLOBAL
++}
++
++async fn record_login_failure(state: &WebServerState, client_key: String) {
++    let mut limiter = state.login_failures.lock().await;
++    if limiter.values().map(Vec::len).sum::<usize>() < LOGIN_MAX_FAILURES_GLOBAL {
++        let failures = limiter.entry(client_key).or_default();
++        if failures.len() < LOGIN_MAX_FAILURES_PER_KEY {
++            failures.push(Instant::now());
++        }
++    }
++}
++
++async fn issue_session(state: &Arc<WebServerState>, headers: &HeaderMap, portal: bool) -> Response {
+     let session_token: String = rand::thread_rng()
+         .sample_iter(&Alphanumeric)
+         .take(48)
+         .map(char::from)
+         .collect();
+     let now = now_epoch_secs();
+-    let exp = now.saturating_add(WEB_SESSION_TTL_SECS);
++    let ttl = if portal { 12 * 3600 } else { WEB_SESSION_TTL_SECS };
++    let exp = now.saturating_add(ttl);
+     {
+         let mut sessions = state.sessions.write().await;
+         sessions.retain(|_, &mut e| e > now);
+@@ -276,16 +291,19 @@
+         }
+         sessions.insert(hash_session_token(&session_token), exp);
+     }
+-    persist_sessions(&state).await;
+-
+-    let secure_attr = if is_https_request(&state, &headers) {
+-        "; Secure"
++    persist_sessions(state).await;
++
++    let flags = if portal {
++        "Secure; SameSite=Strict"
++    } else if is_https_request(state, headers) {
++        "SameSite=Lax; Secure"
+     } else {
+-        ""
++        "SameSite=Lax"
+     };
+     let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
++    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+     if let Ok(cookie) = HeaderValue::from_str(&format!(
+-        "tela_session={session_token}; HttpOnly; SameSite=Lax{secure_attr}; Path=/; Max-Age={WEB_SESSION_TTL_SECS}"
++        "tela_session={session_token}; HttpOnly; {flags}; Path=/; Max-Age={ttl}"
+     )) {
+         resp.headers_mut().insert(header::SET_COOKIE, cookie);
+     }
+diff --git a/src-tauri/src/web/mod.rs b/src-tauri/src/web/mod.rs
+--- a/src-tauri/src/web/mod.rs
++++ b/src-tauri/src/web/mod.rs
+@@ -55,6 +55,7 @@
+     uploads_dir: PathBuf,
+     sessions_file: PathBuf,
+     web_password: Option<String>,
++    chenyu_portal: Option<auth::chenyu::Portal>,
+     instance: bool,
+     public_url_is_https: bool,
+     /// 持久化会话表：key = sha256(session_token), value = 过期 epoch 秒
+@@ -161,6 +162,10 @@
+         sessions_file,
+         instance,
+         web_password: web_password.clone(),
++        chenyu_portal: auth::chenyu::Portal::new(
++            instance,
++            std::env::var_os("SUIFENG_PORTAL_DIR").map(PathBuf::from),
++        ),
+         public_url_is_https,
+         sessions: RwLock::new(persisted_sessions),
+         login_failures: Mutex::new(HashMap::new()),
+@@ -175,6 +180,12 @@
+ 
+     let api_router = Router::new()
+         .route("/api/auth/status", get(handle_auth_status))
++        .route(
++            "/api/auth/portal",
++            get(auth::chenyu::challenge)
++                .post(auth::chenyu::redeem)
++                .layer(DefaultBodyLimit::max(512)),
++        )
+         .route("/api/auth/login", post(handle_auth_login))
+         .route("/api/auth/logout", post(handle_auth_logout))
+         .route("/api/runtime-state", get(handle_runtime_state))
+@@ -343,7 +354,7 @@
+ 
+     use crate::paths::AppConfig;
+ 
+-    fn make_web_test_paths(tag: &str) -> AppPaths {
++    pub(super) fn make_web_test_paths(tag: &str) -> AppPaths {
+         let tmp = std::env::temp_dir().join(format!(
+             "tela_web_test_{}_{}",
+             tag,
+@@ -420,6 +431,7 @@
+             sessions_file: paths.data_dir.join("web_sessions.json"),
+             web_password: Some("SecretPass!42".to_string()),
+             instance: false,
++            chenyu_portal: None,
+             public_url_is_https: false,
+             sessions: RwLock::new(HashMap::new()),
+             login_failures: Mutex::new(HashMap::new()),
+diff --git a/src-tauri/src/web/runtime.rs b/src-tauri/src/web/runtime.rs
+--- a/src-tauri/src/web/runtime.rs
++++ b/src-tauri/src/web/runtime.rs
+@@ -7,7 +7,7 @@
+ 
+ use axum::extract::{Path, State};
+ use axum::http::{HeaderMap, StatusCode};
+-use axum::response::sse::{Event, KeepAlive, Sse};
++use axum::response::sse::{Event, Sse};
+ use axum::response::{IntoResponse, Response};
+ use axum::Json;
+ use futures_util::stream::Stream;
+@@ -241,11 +241,22 @@
+                 }
+             }
+         }));
+-    Sse::new(stream)
+-        .keep_alive(
+-            KeepAlive::new()
+-                .interval(Duration::from_secs(15))
+-                .text("ping"),
+-        )
+-        .into_response()
+-}
++    // ChenYu reverse proxy buffers small chunks. SSE comments are ignored by
++    // EventSource. Prime it on connect and flush even when events arrive often.
++    use futures_util::StreamExt;
++    let start = futures_util::stream::iter([
++        Ok::<_, Infallible>(Event::default().comment("ready")),
++        Ok(Event::default().comment(" ".repeat(65536))),
++    ]);
++    let tick = futures_util::stream::unfold((), |_| async {
++        tokio::time::sleep(Duration::from_secs(6)).await;
++        Some((Ok::<_, Infallible>(Event::default().comment(" ".repeat(32768))), ()))
++    });
++    let mut response = Sse::new(start.chain(futures_util::stream::select(stream, tick)))
++        .into_response();
++    response.headers_mut().insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
++    response.headers_mut().insert(
++        "cache-control", axum::http::HeaderValue::from_static("no-store, no-transform"),
++    );
++    response
++}
+diff --git a/src-tauri/src/web/auth/chenyu.rs b/src-tauri/src/web/auth/chenyu.rs
+new file mode 100644
+--- /dev/null
++++ b/src-tauri/src/web/auth/chenyu.rs
+@@ -0,0 +1,225 @@
++//! ChenYu-only, short-lived Jupyter grants. This module never receives the
++//! provider key or Jupyter credentials. Each Studio instance has its own
++//! password, bounded challenge store and private runtime directory.
++use super::*;
++use tokio::sync::Mutex;
++
++const CHECK_COOKIE: &str = "__Host-suifeng-check";
++const CHALLENGE_TTL: u64 = 90;
++const GRANT_TTL: u64 = 30;
++
++pub(in crate::web) struct Portal {
++    dir: PathBuf,
++    challenges: Mutex<HashMap<String, u64>>,
++}
++
++fn private_entry(path: &StdPath, directory: bool) -> bool {
++    let Ok(meta) = std::fs::symlink_metadata(path) else {
++        return false;
++    };
++    let invalid = if directory {
++        !meta.is_dir()
++    } else {
++        !meta.is_file() || meta.len() > 20
++    };
++    if invalid {
++        return false;
++    }
++    #[cfg(target_os = "linux")]
++    {
++        use std::os::unix::fs::MetadataExt;
++        let Ok(owner) = std::fs::metadata("/proc/self") else {
++            return false;
++        };
++        let mode = if directory { 0o700 } else { 0o600 };
++        if meta.uid() != owner.uid()
++            || meta.mode() & 0o777 != mode
++            || (!directory && meta.nlink() != 1)
++        {
++            return false;
++        }
++        if directory && !path.canonicalize().is_ok_and(|p| p == path) {
++            return false;
++        }
++    }
++    true
++}
++
++impl Portal {
++    pub(in crate::web) fn new(instance: bool, dir: Option<PathBuf>) -> Option<Self> {
++        let dir = dir?;
++        if !instance || !dir.is_absolute() || !private_entry(&dir, true) {
++            return None;
++        }
++        Some(Self {
++            dir,
++            challenges: Mutex::new(HashMap::new()),
++        })
++    }
++}
++
++fn configured(state: &WebServerState) -> Option<(&Portal, &str)> {
++    let portal = state.chenyu_portal.as_ref()?;
++    let secret = state.web_password.as_deref()?;
++    (state.instance
++        && secret.len() == 43
++        && secret
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
++        && private_entry(&portal.dir, true))
++    .then_some((portal, secret))
++}
++
++pub(in crate::web) async fn challenge(
++    State(state): State<Arc<WebServerState>>,
++    ConnectInfo(remote): ConnectInfo<SocketAddr>,
++    headers: HeaderMap,
++) -> Response {
++    let Some((portal, _)) = configured(&state) else {
++        return StatusCode::NOT_FOUND.into_response();
++    };
++    let key = login_client_key(&headers, Some(remote));
++    if login_limited(&state, &key).await {
++        return StatusCode::TOO_MANY_REQUESTS.into_response();
++    }
++    let now = now_epoch_secs();
++    let verifier: String = rand::thread_rng()
++        .sample_iter(&Alphanumeric)
++        .take(48)
++        .map(char::from)
++        .collect();
++    let challenge = hash_session_token(&verifier);
++    {
++        let mut checks = portal.challenges.lock().await;
++        checks.retain(|_, expires| *expires > now);
++        if checks.len() >= MAX_WEB_SESSIONS {
++            return StatusCode::TOO_MANY_REQUESTS.into_response();
++        }
++        checks.insert(challenge.clone(), now.saturating_add(CHALLENGE_TTL));
++    }
++    let mut response = Json(json!({"challenge": challenge})).into_response();
++    let cookie = format!("{CHECK_COOKIE}={verifier}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={CHALLENGE_TTL}");
++    response.headers_mut().insert(
++        header::SET_COOKIE,
++        HeaderValue::from_str(&cookie).expect("alphanumeric cookie"),
++    );
++    response.headers_mut().insert(
++        header::CACHE_CONTROL,
++        HeaderValue::from_static("private, no-store"),
++    );
++    response.headers_mut().insert(
++        "cross-origin-resource-policy",
++        HeaderValue::from_static("same-origin"),
++    );
++    response
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(in crate::web) struct PortalRequest {
++    proof: String,
++}
++
++fn lower_hex(value: &str, len: usize) -> bool {
++    value.len() == len
++        && value
++            .bytes()
++            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
++}
++
++fn valid_origin(headers: &HeaderMap) -> bool {
++    let one = |name: &'static str| {
++        let mut values = headers.get_all(name).iter();
++        let first = values.next()?.to_str().ok()?;
++        values.next().is_none().then_some(first)
++    };
++    let Some(origin) = one("origin") else {
++        return false;
++    };
++    if Some(origin) != one("x-suifeng-origin") {
++        return false;
++    }
++    let Some(host) = origin
++        .strip_prefix("https://")
++        .and_then(|x| x.strip_suffix(".chenyu.cn"))
++    else {
++        return false;
++    };
++    let Some((label, region)) = host.split_once('.') else {
++        return false;
++    };
++    label.strip_suffix("88").is_some_and(|id| lower_hex(id, 32))
++        && !region.is_empty()
++        && region.len() <= 63
++        && !region.starts_with('-')
++        && !region.ends_with('-')
++        && region
++            .bytes()
++            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
++}
++
++async fn consume(portal: &Portal, secret: &str, headers: &HeaderMap, proof: &str) -> bool {
++    if !valid_origin(headers)
++        || !lower_hex(proof, 64)
++        || headers.contains_key(header::AUTHORIZATION)
++    {
++        return false;
++    }
++    let Some(verifier) = extract_cookie(headers, CHECK_COOKIE) else {
++        return false;
++    };
++    if verifier.len() != 48 || !verifier.bytes().all(|b| b.is_ascii_alphanumeric()) {
++        return false;
++    }
++    let challenge = hash_session_token(verifier);
++    let now = now_epoch_secs();
++    let mut checks = portal.challenges.lock().await;
++    if !checks.get(&challenge).is_some_and(|expiry| *expiry > now) {
++        return false;
++    }
++    let name = hash_session_token(&format!("{secret}:{proof}:{challenge}"));
++    let path = portal.dir.join(format!("grant-{name}"));
++    if !private_entry(&path, false) {
++        return false;
++    }
++    let Ok(text) = std::fs::read_to_string(&path) else {
++        return false;
++    };
++    if std::fs::remove_file(&path).is_err() {
++        return false;
++    }
++    checks.remove(&challenge);
++    text.parse::<u64>()
++        .is_ok_and(|expiry| expiry > now && expiry <= now.saturating_add(GRANT_TTL))
++}
++
++pub(in crate::web) async fn redeem(
++    State(state): State<Arc<WebServerState>>,
++    ConnectInfo(remote): ConnectInfo<SocketAddr>,
++    headers: HeaderMap,
++    Json(request): Json<PortalRequest>,
++) -> Response {
++    let Some((portal, secret)) = configured(&state) else {
++        return StatusCode::NOT_FOUND.into_response();
++    };
++    let key = login_client_key(&headers, Some(remote));
++    if login_limited(&state, &key).await {
++        return StatusCode::TOO_MANY_REQUESTS.into_response();
++    }
++    if !consume(portal, secret, &headers, &request.proof).await {
++        record_login_failure(&state, key).await;
++        return (StatusCode::UNAUTHORIZED, Json(json!({"ok":false}))).into_response();
++    }
++    state.login_failures.lock().await.remove(&key);
++    let mut response = issue_session(&state, &headers, true).await;
++    response.headers_mut().append(
++        header::SET_COOKIE,
++        HeaderValue::from_static(
++            "__Host-suifeng-check=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
++        ),
++    );
++    response
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src-tauri/src/web/auth/chenyu/tests.rs b/src-tauri/src/web/auth/chenyu/tests.rs
+new file mode 100644
+--- /dev/null
++++ b/src-tauri/src/web/auth/chenyu/tests.rs
+@@ -0,0 +1,412 @@
++//! No listener, browser, provider credentials or external service. The assertions
++//! invoke the real handlers with private fixture directories and synthetic input.
++use super::*;
++use crate::paths::AppConfig;
++use crate::web::{
++    tests::make_web_test_paths, AppEventMessage, AppEventSink, AppState, LocalMediaServer,
++    McpContext, McpService, McpTaskRegistry, ModelDownloadManager, RenderController,
++    TelaSupervisor,
++};
++use serde_json::Value;
++use tokio::sync::{broadcast, RwLock};
++
++const ORIGIN: &str = "https://1111111111111111111111111111111188.cn-test.chenyu.cn";
++
++fn remote() -> ConnectInfo<SocketAddr> {
++    ConnectInfo("127.0.0.1:60100".parse().unwrap())
++}
++fn create_dir(path: &StdPath) {
++    std::fs::create_dir(path).unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
++    }
++}
++
++fn fixture() -> Arc<WebServerState> {
++    let paths = make_web_test_paths("chenyu");
++    let dir = paths.root_dir.join("private-runtime");
++    create_dir(&dir);
++    let cfg = AppConfig::default();
++    let config = Arc::new(RwLock::new(cfg));
++    let supervisor = Arc::new(TelaSupervisor::new(paths.clone()));
++    let downloader = Arc::new(ModelDownloadManager::new());
++    let render_ctrl = Arc::new(RenderController::new());
++    let (event_tx, _) = broadcast::channel::<AppEventMessage>(64);
++    let events = AppEventSink::from_broadcast(event_tx.clone());
++    let media_token = "fixture-only".to_string();
++    let media_server = LocalMediaServer::from_parts(String::new(), media_token.clone());
++    let mcp_ctx = McpContext {
++        app: Some(events.clone()),
++        paths: paths.clone(),
++        config: config.clone(),
++        media_server: Some(media_server.clone()),
++        supervisor: supervisor.clone(),
++        render_ctrl: render_ctrl.clone(),
++        tasks: Arc::new(McpTaskRegistry::new()),
++    };
++    let mcp_service = Arc::new(McpService::new_embedded(mcp_ctx, 8188, None));
++    Arc::new(WebServerState {
++        app: AppState {
++            paths: paths.clone(),
++            config,
++            media_server,
++            supervisor,
++            downloader,
++            render_ctrl,
++            mcp_service,
++            events,
++        },
++        event_tx,
++        media_token,
++        uploads_dir: paths.uploads_dir(),
++        sessions_file: paths.data_dir.join("web_sessions.json"),
++        web_password: Some(
++            rand::thread_rng()
++                .sample_iter(&Alphanumeric)
++                .take(43)
++                .map(char::from)
++                .collect(),
++        ),
++        instance: true,
++        chenyu_portal: Portal::new(true, Some(dir)),
++        public_url_is_https: false,
++        sessions: RwLock::new(HashMap::new()),
++        login_failures: Mutex::new(HashMap::new()),
++        tasks: RwLock::new(HashMap::new()),
++        live_jobs: RwLock::new(HashMap::new()),
++        downloads: RwLock::new(HashMap::new()),
++    })
++}
++
++async fn prepare(s: &Arc<WebServerState>) -> (HeaderMap, String, String) {
++    let response = challenge(State(s.clone()), remote(), HeaderMap::new()).await;
++    assert_eq!(response.status(), StatusCode::OK);
++    let header = response.headers()[header::SET_COOKIE].to_str().unwrap();
++    assert!(header.contains("Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=90"));
++    let mut headers = HeaderMap::new();
++    headers.insert(
++        header::COOKIE,
++        HeaderValue::from_str(header.split(';').next().unwrap()).unwrap(),
++    );
++    headers.insert(header::ORIGIN, HeaderValue::from_static(ORIGIN));
++    headers.insert("x-suifeng-origin", HeaderValue::from_static(ORIGIN));
++    let bytes = axum::body::to_bytes(response.into_body(), 1024)
++        .await
++        .unwrap();
++    let value: Value = serde_json::from_slice(&bytes).unwrap();
++    let digest = value["challenge"].as_str().unwrap().to_owned();
++    assert_eq!(
++        hash_session_token(extract_cookie(&headers, CHECK_COOKIE).unwrap()),
++        digest
++    );
++    let proof = hash_session_token(&uuid::Uuid::new_v4().to_string());
++    (headers, digest, proof)
++}
++fn grant(s: &WebServerState, challenge: &str, proof: &str, expiry: u64) -> PathBuf {
++    let name = hash_session_token(&format!(
++        "{}:{proof}:{challenge}",
++        s.web_password.as_ref().unwrap()
++    ));
++    let path = s
++        .chenyu_portal
++        .as_ref()
++        .unwrap()
++        .dir
++        .join(format!("grant-{name}"));
++    std::fs::write(&path, expiry.to_string()).unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
++    }
++    path
++}
++async fn exchange(s: &Arc<WebServerState>, headers: HeaderMap, proof: &str) -> Response {
++    redeem(
++        State(s.clone()),
++        remote(),
++        headers,
++        Json(PortalRequest {
++            proof: proof.to_string(),
++        }),
++    )
++    .await
++}
++async fn login(s: &Arc<WebServerState>, password: String) -> Response {
++    let mut headers = HeaderMap::new();
++    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
++    handle_auth_login(
++        State(s.clone()),
++        remote(),
++        headers,
++        Json(LoginRequest { password }),
++    )
++    .await
++}
++fn close(s: &WebServerState) {
++    assert!(!s.sessions_file.exists());
++    let root = &s.app.paths.root_dir;
++    assert_eq!(root.parent().unwrap(), std::env::temp_dir());
++    assert!(root
++        .file_name()
++        .unwrap()
++        .to_string_lossy()
++        .starts_with("tela_web_test_chenyu_"));
++    std::fs::remove_dir_all(root).unwrap();
++}
++
++#[tokio::test]
++async fn portal_enabled_only_on_private_instance() {
++    let mut s = fixture();
++    let dir = s.chenyu_portal.as_ref().unwrap().dir.clone();
++    assert!(Portal::new(false, Some(dir)).is_none());
++    assert!(Portal::new(true, Some(PathBuf::from("relative"))).is_none());
++    assert!(Portal::new(true, None).is_none());
++    Arc::get_mut(&mut s).unwrap().instance = false;
++    assert_eq!(
++        challenge(State(s.clone()), remote(), HeaderMap::new())
++            .await
++            .status(),
++        StatusCode::NOT_FOUND
++    );
++    let state = Arc::get_mut(&mut s).unwrap();
++    state.instance = true;
++    state.web_password = None;
++    assert_eq!(
++        challenge(State(s.clone()), remote(), HeaderMap::new())
++            .await
++            .status(),
++        StatusCode::NOT_FOUND
++    );
++    close(&s)
++}
++
++#[tokio::test]
++async fn portal_bindings_single_use_logout_and_memory_only() {
++    let s = fixture();
++    let (h, c, p) = prepare(&s).await;
++    let file = grant(&s, &c, &p, now_epoch_secs() + 30);
++    let mut other = h.clone();
++    other.insert(
++        "x-suifeng-origin",
++        HeaderValue::from_static("https://example.invalid"),
++    );
++    assert_eq!(
++        exchange(&s, other, &p).await.status(),
++        StatusCode::UNAUTHORIZED
++    );
++    let (second, _, _) = prepare(&s).await;
++    assert_eq!(
++        exchange(&s, second, &p).await.status(),
++        StatusCode::UNAUTHORIZED
++    );
++    let mut none = h.clone();
++    none.remove(header::COOKIE);
++    assert_eq!(
++        exchange(&s, none, &p).await.status(),
++        StatusCode::UNAUTHORIZED
++    );
++    assert!(file.is_file());
++    let reply = exchange(&s, h.clone(), &p).await;
++    assert_eq!(reply.status(), StatusCode::OK);
++    assert!(!file.exists());
++    let cookie = reply.headers()[header::SET_COOKIE].to_str().unwrap();
++    assert!(
++        cookie.starts_with("tela_session=")
++            && cookie.contains("HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200")
++    );
++    assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
++    assert_eq!(
++        reply.headers().get_all(header::SET_COOKIE).iter().count(),
++        2
++    );
++    let mut session = HeaderMap::new();
++    session.insert(
++        header::COOKIE,
++        HeaderValue::from_str(cookie.split(';').next().unwrap()).unwrap(),
++    );
++    assert!(is_web_authorized(&s, &session, false).await);
++    assert!(!s.sessions_file.exists());
++    assert_eq!(exchange(&s, h, &p).await.status(), StatusCode::UNAUTHORIZED);
++    let _ = handle_auth_logout(State(s.clone()), session.clone()).await;
++    assert!(!is_web_authorized(&s, &session, false).await);
++    assert!(s.sessions.read().await.is_empty());
++    close(&s)
++}
++
++#[tokio::test]
++async fn portal_grant_lifetime_instance_and_challenge_isolation() {
++    let s = fixture();
++    let t = fixture();
++    let (h, c, p) = prepare(&s).await;
++    grant(&s, &c, &p, now_epoch_secs() + 30);
++    assert_eq!(
++        exchange(&t, h.clone(), &p).await.status(),
++        StatusCode::UNAUTHORIZED
++    );
++    let portal = s.chenyu_portal.as_ref().unwrap();
++    portal
++        .challenges
++        .lock()
++        .await
++        .insert(c, now_epoch_secs() - 1);
++    assert_eq!(exchange(&s, h, &p).await.status(), StatusCode::UNAUTHORIZED);
++    for expiry in [now_epoch_secs() - 1, now_epoch_secs() + 100] {
++        let (h, c, p) = prepare(&s).await;
++        grant(&s, &c, &p, expiry);
++        assert_eq!(exchange(&s, h, &p).await.status(), StatusCode::UNAUTHORIZED);
++    }
++    assert!(s.sessions.read().await.is_empty() && t.sessions.read().await.is_empty());
++    close(&s);
++    close(&t)
++}
++
++#[tokio::test]
++async fn portal_concurrent_claims_have_one_winner() {
++    let s = fixture();
++    let (h, c, p) = prepare(&s).await;
++    grant(&s, &c, &p, now_epoch_secs() + 30);
++    let (a, b) = tokio::join!(exchange(&s, h.clone(), &p), exchange(&s, h, &p));
++    let mut codes = [a.status().as_u16(), b.status().as_u16()];
++    codes.sort();
++    assert_eq!(codes, [200, 401]);
++    assert_eq!(s.sessions.read().await.len(), 1);
++    close(&s)
++}
++
++#[tokio::test]
++async fn portal_and_password_share_both_limits_and_keep_existing_password_flow() {
++    let s = fixture();
++    let secret = s.web_password.clone().unwrap();
++    let reply = login(&s, secret.clone()).await;
++    assert_eq!(reply.status(), StatusCode::OK);
++    assert!(reply.headers()[header::SET_COOKIE]
++        .to_str()
++        .unwrap()
++        .contains("HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=604800"));
++    let (h, _, p) = prepare(&s).await;
++    for _ in 0..LOGIN_MAX_FAILURES_PER_KEY {
++        assert_eq!(
++            exchange(&s, h.clone(), &p).await.status(),
++            StatusCode::UNAUTHORIZED
++        );
++    }
++    assert_eq!(
++        login(&s, secret.clone()).await.status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    assert_eq!(
++        challenge(State(s.clone()), remote(), HeaderMap::new())
++            .await
++            .status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    s.login_failures.lock().await.clear();
++    for _ in 0..LOGIN_MAX_FAILURES_PER_KEY {
++        assert_eq!(
++            login(&s, "incorrect".into()).await.status(),
++            StatusCode::UNAUTHORIZED
++        );
++    }
++    assert_eq!(
++        exchange(&s, h.clone(), &p).await.status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    let mut failures = s.login_failures.lock().await;
++    failures.clear();
++    for i in 0..LOGIN_MAX_FAILURES_GLOBAL {
++        failures.insert(format!("fixture-{i}"), vec![Instant::now()]);
++    }
++    drop(failures);
++    assert_eq!(
++        exchange(&s, h, &p).await.status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    assert_eq!(
++        login(&s, secret).await.status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    close(&s)
++}
++
++#[tokio::test]
++async fn portal_challenges_sessions_are_bounded_and_ephemeral() {
++    let s = fixture();
++    let (h, c, p) = prepare(&s).await;
++    grant(&s, &c, &p, now_epoch_secs() + 30);
++    let portal = s.chenyu_portal.as_ref().unwrap();
++    for idx in 1..MAX_WEB_SESSIONS {
++        portal
++            .challenges
++            .lock()
++            .await
++            .insert(format!("fixture-{idx}"), now_epoch_secs() + 30);
++    }
++    assert_eq!(
++        challenge(State(s.clone()), remote(), HeaderMap::new())
++            .await
++            .status(),
++        StatusCode::TOO_MANY_REQUESTS
++    );
++    for idx in 0..MAX_WEB_SESSIONS {
++        s.sessions
++            .write()
++            .await
++            .insert(format!("fixture-{idx}"), now_epoch_secs() + 10);
++    }
++    assert_eq!(exchange(&s, h, &p).await.status(), StatusCode::OK);
++    assert_eq!(s.sessions.read().await.len(), MAX_WEB_SESSIONS);
++    assert_eq!(portal.challenges.lock().await.len(), MAX_WEB_SESSIONS - 1);
++    assert!(!s.sessions_file.exists());
++    close(&s)
++}
++
++#[tokio::test]
++async fn portal_sse_only_primes_authenticated_streams() {
++    use crate::web::runtime::handle_events;
++    use futures_util::StreamExt;
++    let s = fixture();
++    let anon = handle_events(State(s.clone()), HeaderMap::new()).await;
++    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
++    let (h, c, p) = prepare(&s).await;
++    grant(&s, &c, &p, now_epoch_secs() + 30);
++    let ok = exchange(&s, h, &p).await;
++    let mut hdr = HeaderMap::new();
++    let auth = ok.headers()[header::SET_COOKIE].to_str().unwrap();
++    hdr.insert(
++        header::COOKIE,
++        HeaderValue::from_str(auth.split(';').next().unwrap()).unwrap(),
++    );
++    let resp = handle_events(State(s.clone()), hdr).await;
++    assert_eq!(resp.status(), StatusCode::OK);
++    assert_eq!(resp.headers()["x-accel-buffering"], "no");
++    assert_eq!(
++        resp.headers()[header::CACHE_CONTROL],
++        "no-store, no-transform"
++    );
++    let mut frames = resp.into_body().into_data_stream();
++    let a = tokio::time::timeout(Duration::from_secs(1), frames.next())
++        .await
++        .unwrap()
++        .unwrap()
++        .unwrap();
++    let b = tokio::time::timeout(Duration::from_secs(1), frames.next())
++        .await
++        .unwrap()
++        .unwrap()
++        .unwrap();
++    assert_eq!(
++        std::str::from_utf8(&a)
++            .unwrap()
++            .trim_start_matches(':')
++            .trim(),
++        "ready"
++    );
++    assert!(
++        b.starts_with(b":") && b.len() >= 65536 && b[1..].iter().all(|ch| ch.is_ascii_whitespace())
++    );
++    drop(frames);
++    close(&s)
++}

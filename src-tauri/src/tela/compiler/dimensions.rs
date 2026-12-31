@@ -31,11 +31,47 @@ pub const DEFAULT_AUTO_WINDOW_OVERLAP: u32 = 22;
 
 /// MiniMax-H3 官方 17k + 5 帧对齐
 pub fn snap_minimax_frames(duration_sec: f64, fps: u32) -> u32 {
-    let sec = duration_sec.clamp(0.5, MAX_SHOT_DURATION_SEC);
+    let sec = if duration_sec.is_finite() {
+        duration_sec.clamp(0.5, MAX_SHOT_DURATION_SEC)
+    } else {
+        5.0
+    };
     let rate = fps.max(1) as f64;
     let n = (sec * rate).round().max(5.0) as u32;
     let rem = (5 + 17 - (n % 17)) % 17;
     (n + rem).min(MAX_MINIMAX_FRAMES)
+}
+
+/// 将手动指定的滑窗单窗帧数对齐到 MiniMax-H3 的 17k + 5 网格；若目标总帧数不超过单窗则返回 0（无需滑窗）
+pub fn snap_window_frames(raw: u32, total_frames: u32) -> u32 {
+    if raw == 0 || total_frames <= 39 || total_frames <= raw {
+        return 0;
+    }
+    let ceiling = total_frames.saturating_sub(17).max(39);
+    let clamped = raw.clamp(39, ceiling);
+    let k = clamped.saturating_sub(5) / 17;
+    let snapped = (k * 17 + 5).max(39);
+    if snapped < total_frames {
+        snapped
+    } else {
+        0
+    }
+}
+
+/// 将滑窗重叠帧数对齐到 17k + 5 网格并严格小于 `window_frames`
+pub fn snap_window_overlap(raw: u32, window_frames: u32) -> u32 {
+    if window_frames <= 22 {
+        return 5;
+    }
+    let max_ov = window_frames.saturating_sub(17).max(5);
+    let clamped = raw.clamp(5, max_ov);
+    let k = ((clamped.saturating_sub(5) as f64) / 17.0).round() as u32;
+    let snapped = (k * 17 + 5).clamp(5, max_ov);
+    if snapped <= max_ov {
+        snapped
+    } else {
+        5
+    }
 }
 
 /// 判断目标权重或量化配置是否为 4-bit（INT4 / W4A8 / W4A4 / NVFP4），此类权重仅允许 :branch LoRA
@@ -133,14 +169,24 @@ fn compute_dimensions_with_cap(
         }),
     };
     if let Some((rw, rh)) = ratio {
-        let mp = megapixels.clamp(min_mp, max_mp);
+        let mp = if megapixels.is_finite() {
+            megapixels.clamp(min_mp, max_mp)
+        } else {
+            min_mp
+        };
         let scale = ((mp * 1_000_000.0) / (rw * rh)).sqrt();
         let w = (((rw * scale) / 32.0).round() as u32 * 32).max(256);
         let h = (((rh * scale) / 32.0).round() as u32 * 32).max(256);
         (w, h)
     } else {
-        let w = ((custom_w.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
-        let h = ((custom_h.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
+        let mut w = ((custom_w.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
+        let mut h = ((custom_h.max(256) as f64 / 32.0).round() as u32 * 32).max(256);
+        let mp = (w as f64 * h as f64) / 1_000_000.0;
+        if mp > max_mp {
+            let factor = (max_mp / mp).sqrt();
+            w = (((w as f64 * factor) / 32.0).floor() as u32 * 32).max(256);
+            h = (((h as f64 * factor) / 32.0).floor() as u32 * 32).max(256);
+        }
         (w, h)
     }
 }

@@ -1,7 +1,5 @@
 //! MCP 导演台预检、分镜渲染、Take 超清与管理、整片混音导出、音轨编排与工作坊生图工具
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -76,6 +74,11 @@ pub(super) async fn tool_director_render_shot(
 
     if target_ids.is_empty() {
         return Err(AppError::msg("没有可渲染的分镜 ID"));
+    }
+    for sid in &target_ids {
+        if !proj.shots.iter().any(|s| s.id == *sid) {
+            return Err(AppError::msg(format!("找不到目标分镜: {sid}")));
+        }
     }
 
     let cfg = ctx.config.read().await.clone();
@@ -221,7 +224,15 @@ pub(super) async fn tool_director_export_movie(ctx: &McpContext, args: &Value) -
         .get("muteAudio")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let out_path = opt_str(args, "outPath");
+    let out_path = match opt_str(args, "outPath") {
+        Some(p) => Some(
+            ctx.paths
+                .resolve_server_output_path(&p)?
+                .to_string_lossy()
+                .to_string(),
+        ),
+        None => None,
+    };
 
     let cfg = ctx.config.read().await.clone();
     let upscale_env = ctx
@@ -278,8 +289,12 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
             store::import_file_into_project(&ctx.paths, &project_id, &downloaded, "assets");
         ctx.paths.cleanup_uploaded_temp_file(&downloaded);
         Some(imported?.0)
+    } else if let Some(rp) = opt_str(args, "sourceRelPath") {
+        ctx.paths
+            .resolve_safe_rel_path_in(&rp, &["projects/", "outputs/", "data/uploads/"])?;
+        Some(rp)
     } else {
-        opt_str(args, "sourceRelPath")
+        None
     };
 
     let raw_ref_rel_paths: Vec<String> = args
@@ -300,9 +315,19 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
             ctx.paths.cleanup_uploaded_temp_file(&downloaded);
             ref_rel_paths.push(imported?.0);
         } else {
+            ctx.paths
+                .resolve_safe_rel_path_in(&raw, &["projects/", "outputs/", "data/uploads/"])?;
             ref_rel_paths.push(raw);
         }
     }
+    let mask_rel_path = match opt_str(args, "maskRelPath") {
+        Some(mp) => {
+            ctx.paths
+                .resolve_safe_rel_path_in(&mp, &["projects/", "outputs/", "data/uploads/"])?;
+            Some(mp)
+        }
+        None => None,
+    };
 
     let cfg = ctx.config.read().await.clone();
     let res = client::generate_workshop_image_with_source(
@@ -322,7 +347,7 @@ pub(super) async fn tool_generate_workshop_image(ctx: &McpContext, args: &Value)
             model: opt_str(args, "model"),
             source_rel_path,
             ref_rel_paths,
-            mask_rel_path: opt_str(args, "maskRelPath"),
+            mask_rel_path,
             mask_feather: args
                 .get("maskFeather")
                 .and_then(|v| v.as_u64())
@@ -482,10 +507,17 @@ pub(super) async fn tool_director_manage_audio_tracks(
         }
         "remove_track" => {
             let track_id = req_str(args, "trackId")?;
+            let before = proj.audio_tracks.len();
             proj.audio_tracks.retain(|t| t.id != track_id);
+            if proj.audio_tracks.len() == before {
+                return Err(AppError::msg(format!("未找到目标音轨: {track_id}")));
+            }
         }
         "add_clip" => {
             let track_id = req_str(args, "trackId")?;
+            if !proj.audio_tracks.iter().any(|t| t.id == track_id) {
+                return Err(AppError::msg("未找到目标音轨"));
+            }
             let (rel_path, default_name) = if let Some(url) = opt_str(args, "mediaUrl")
                 .or_else(|| opt_str(args, "localPath").filter(|s| is_http_url(s)))
             {
@@ -499,22 +531,31 @@ pub(super) async fn tool_director_manage_audio_tracks(
                 ctx.paths.cleanup_uploaded_temp_file(&downloaded);
                 res?
             } else if let Some(lp) = opt_str(args, "localPath") {
-                let p = PathBuf::from(&lp);
+                let p = ctx.paths.resolve_server_input_path(&lp)?;
                 let res = store::import_file_into_project(&ctx.paths, &project_id, &p, "assets");
                 ctx.paths.cleanup_uploaded_temp_file(&p);
                 let (rel, orig) = res?;
                 (rel, orig)
             } else if let Some(rp) = opt_str(args, "relPath") {
-                let abs = ctx.paths.resolve_safe_rel_path(&rp)?;
+                let abs = ctx.paths.resolve_safe_rel_path_in(
+                    &rp,
+                    &["projects/", "outputs/", "data/uploads/"],
+                )?;
                 if !abs.is_file() {
                     return Err(AppError::msg("音频文件不存在"));
                 }
-                let fname = abs
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("音频片段")
-                    .to_string();
-                (rp.replace('\\', "/"), fname)
+                let norm = rp.trim().replace('\\', "/");
+                let prefix = format!("projects/{project_id}/");
+                if norm.starts_with(&prefix) {
+                    let fname = abs
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("音频片段")
+                        .to_string();
+                    (norm, fname)
+                } else {
+                    store::import_file_into_project(&ctx.paths, &project_id, &abs, "assets")?
+                }
             } else {
                 return Err(AppError::msg("add_clip 需要传入 relPath、localPath 或 mediaUrl"));
             };
@@ -622,7 +663,11 @@ pub(super) async fn tool_director_manage_audio_tracks(
                 .iter_mut()
                 .find(|t| t.id == track_id)
                 .ok_or_else(|| AppError::msg("未找到目标音轨"))?;
+            let before = trk.clips.len();
             trk.clips.retain(|c| c.id != clip_id);
+            if trk.clips.len() == before {
+                return Err(AppError::msg(format!("未找到目标音频片段: {clip_id}")));
+            }
         }
         other => return Err(AppError::msg(format!("不支持的 audio track action: {other}"))),
     }

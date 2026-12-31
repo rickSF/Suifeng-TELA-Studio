@@ -50,6 +50,7 @@ pub(super) async fn tool_quick_run_video(ctx: &McpContext, args: &Value) -> AppR
         .unwrap_or_default();
 
     let req = QuickVideoRequest {
+        refmod_id: None, refmod_strength: None,
         prompt: req_str(args, "prompt")?,
         aspect_ratio: opt_str(args, "aspectRatio").unwrap_or_else(|| "16:9".to_string()),
         duration_sec: args

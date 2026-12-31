@@ -282,7 +282,15 @@ pub async fn run_director_shot(
     state: State<'_, AppState>,
     project_id: String,
     shot_id: String,
+    snapshot: Option<DirectorProject>,
 ) -> AppResult<DirectorProject> {
+    if snapshot.is_some() {
+        let cfg = state.config.read().await.clone();
+        return crate::tela::client::render_director_snapshot(
+            &state.events, &state.paths, &state.media_server, &state.supervisor,
+            &state.render_ctrl, &cfg, &project_id, &shot_id, "director_shot", snapshot,
+        ).await;
+    }
     ops::run_director_shot(&state, project_id, shot_id).await
 }
 #[tauri::command]
@@ -466,6 +474,14 @@ pub async fn clear_failed_generation_records(state: State<'_, AppState>) -> AppR
     ops::clear_failed_generation_records(&state).await
 }
 #[tauri::command]
+pub async fn import_local_refmod(state: State<'_, AppState>, path:String,name:String) -> AppResult<String>{
+    super::creative::import_local_card(&state.paths,std::path::Path::new(&path),&name)
+}
+#[tauri::command]
+pub async fn run_creative_tool(state: State<'_, AppState>, request: super::CreativeRequest) -> AppResult<serde_json::Value> {
+    ops::run_creative_tool(&state, request).await
+}
+#[tauri::command]
 pub async fn quick_run_video(
     state: State<'_, AppState>,
     request: QuickVideoRequest,
@@ -529,6 +545,8 @@ pub async fn optimize_prompt(
     language: Option<String>,
     kind: Option<String>,
     video: Option<ops::VideoContext>,
+    image: Option<ops::ImageContext>,
+    magi_frame: Option<[u32; 3]>,
 ) -> AppResult<PromptOptimizeResponse> {
-    ops::optimize_prompt(&state, prompt, action, language, kind, video).await
+    ops::optimize_prompt(&state, prompt, action, language, kind, video, image, magi_frame).await
 }

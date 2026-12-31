@@ -119,6 +119,29 @@ pub fn build_cli_render_args(
     prompt_neg_file: Option<&Path>,
     vram_budget_override: Option<&str>,
 ) -> Vec<String> {
+    build_cli_render_args_with_vae(
+        body,
+        cfg,
+        out_path,
+        is_image_output,
+        prompt_file,
+        prompt_neg_file,
+        vram_budget_override,
+        cfg.video_vae_precision == "fp16",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cli_render_args_with_vae(
+    body: &Value,
+    cfg: &AppConfig,
+    out_path: &Path,
+    is_image_output: bool,
+    prompt_file: Option<&Path>,
+    prompt_neg_file: Option<&Path>,
+    vram_budget_override: Option<&str>,
+    use_vae_fp16: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "render".into(),
         "--offline".into(),
@@ -186,7 +209,7 @@ pub fn build_cli_render_args(
     let is_ideogram_model = body
         .get("model")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_lowercase().contains("ideogram"))
+        .map(|s| Path::new(s).file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase().contains("ideogram"))
         .unwrap_or(false);
     if is_image_output && !is_ideogram_model {
         args.push("--frames".into());
@@ -401,7 +424,7 @@ pub fn build_cli_render_args(
     crate::tela::supervisor::append_model_quant(
         &mut args, cfg, body.get("model").and_then(Value::as_str).unwrap_or_default(),
     );
-    if !is_image_output && cfg.video_vae_precision == "fp16" {
+    if !is_image_output && use_vae_fp16 {
         args.push("--quant".into());
         args.push("vae-video-dec=fp16".into());
     }
@@ -507,14 +530,25 @@ pub async fn run_tela_cli_render(
             })
             .unwrap_or(false)
             && !has_model);
+    let inv = scan_model_inventory(paths, cfg);
+    let use_vae_fp16 = cfg.video_vae_precision == "fp16" && inv.has_video_vae_fp16;
     if !has_model && !is_standalone_upscaler {
-        let inv = scan_model_inventory(paths, cfg);
         if let Some(fallback_ckpt) = pick_best_image_model(&inv, is_image_output) {
             if let Some(obj) = effective_body.as_object_mut() {
                 obj.insert("model".into(), json!(fallback_ckpt));
             }
         }
     }
+
+    if let Err(err) = crate::tela::client::resolve_render_models(paths, cfg, &mut effective_body) {
+        cleanup_temp_files(&temp_files).await;
+        return Err(err);
+    }
+    let implicit = super::engine_models::implicit_args(
+        paths, cfg, &inv,
+        effective_body.get("model").and_then(Value::as_str).unwrap_or_default(),
+        !is_image_output && use_vae_fp16, false,
+    );
 
     let reporter = ProgressReporter::new(app, job_id, project_id, shot_id, shot_title);
     let started = Instant::now();
@@ -533,7 +567,7 @@ pub async fn run_tela_cli_render(
             );
         }
 
-        let args = build_cli_render_args(
+        let mut args = build_cli_render_args_with_vae(
             &effective_body,
             cfg,
             out_path,
@@ -541,10 +575,15 @@ pub async fn run_tela_cli_render(
             prompt_file.as_deref(),
             prompt_neg_file.as_deref(),
             vram_override.as_deref(),
+            use_vae_fp16,
         );
 
+        super::engine_models::append_defaults(&mut args, &implicit);
         let mut cmd = silent_tokio_cmd(&tela_bin);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.kill_on_drop(true)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for (k, v) in paths.build_tela_env(cfg, None) {
             cmd.env(k, v);
         }
@@ -618,7 +657,7 @@ pub async fn run_tela_cli_render(
                             cur_progress = p;
                         }
                         if let Some(handle) = &app_clone {
-                            let _ = handle.emit(
+                            handle.emit(
                                 "tela://job-progress",
                                 JobProgressEvent {
                                     job_id: job_id_s.clone(),
@@ -647,28 +686,36 @@ pub async fn run_tela_cli_render(
             })
         });
 
-        let status = loop {
-            if let Some(ctrl) = controller {
-                if ctrl.is_cancelled() {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    cleanup_temp_files(&temp_files).await;
-                    return Err(AppError::msg("已取消当前生成任务"));
-                }
+        let outcome = loop {
+            if controller.is_some_and(|ctrl| ctrl.is_cancelled()) {
+                break Err(AppError::msg("已取消当前生成任务"));
             }
-            if let Some(st) = child.try_wait()? {
-                break st;
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => tokio::time::sleep(Duration::from_millis(180)).await,
+                Err(err) => break Err(err.into()),
             }
-            tokio::time::sleep(Duration::from_millis(180)).await;
         };
-
-        if let Some(t) = stderr_task {
-            let _ = t.await;
+        if outcome.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
-        if let Some(t) = stdout_task {
-            let _ = t.await;
+        // Finish both readers before the caller emits its terminal event. A detached
+        // stderr reader could otherwise overwrite cancellation with late progress.
+        for reader in [stderr_task, stdout_task].into_iter().flatten() {
+            if outcome.is_err() {
+                reader.abort();
+            }
+            let _ = reader.await;
         }
         drop(job_obj);
+        let status = match outcome {
+            Ok(status) => status,
+            Err(err) => {
+                cleanup_temp_files(&temp_files).await;
+                return Err(err);
+            }
+        };
 
         if status.success() && out_path.is_file() {
             cleanup_temp_files(&temp_files).await;
@@ -684,7 +731,7 @@ pub async fn run_tela_cli_render(
         if is_oom && attempt < 2 {
             let cur_budget = vram_override
                 .as_deref()
-                .unwrap_or_else(|| cfg.vram_budget.as_str());
+                .unwrap_or(cfg.vram_budget.as_str());
             if let Some(lower) = next_lower_vram_budget(cur_budget, vram_total_mb) {
                 let _ = tokio::fs::remove_file(out_path).await;
                 vram_override = Some(lower);
@@ -717,6 +764,9 @@ pub fn extract_tela_error(raw: &str) -> String {
 
 pub fn translate_common_error(msg: &str) -> String {
     let low = msg.to_ascii_lowercase();
+    if low.contains("relayvsr") && low.contains("quant") && low.contains("only supports int8 or bf16") {
+        return "RelayVSR 放大不支持当前推理精度。请在「系统设置 → 显存与性能 → 推理量化精度」选择「INT8 高画质」，点「保存并热重启引擎」后重试。视频解码精度保持不变。".into();
+    }
     if is_vram_oom_error(&low) {
         return "显存不足：请在「系统设置」中调低显存预算档位（例如 12GB 或 8GB 流式加载），或关闭其他占用显卡的程序后重试。".to_string();
     }
@@ -731,6 +781,9 @@ pub fn translate_common_error(msg: &str) -> String {
     }
     if low.contains("spectral: cannot be combined") {
         return format!("当前镜头选项与光谱加速冲突，请关闭光谱加速后重试：{msg}");
+    }
+    if low.contains("text encoder not found") {
+        return format!("找不到配套文本编码器。请检查模型中心关联的 ComfyUI 模型目录及 text_encoders 或 clip 中的权重文件：{msg}");
     }
     if low.contains("not found") && low.contains("vae") {
         return format!("缺少配套解码器权重，请前往「模型中心」补齐：{msg}");
@@ -804,8 +857,10 @@ mod tests {
                 "facefix=on"
             ]
         });
-        let mut cfg = AppConfig::default();
-        cfg.vram_budget = "12gb".into();
+        let cfg = AppConfig {
+            vram_budget: "12gb".into(),
+            ..AppConfig::default()
+        };
         let args = build_cli_render_args(
             &body,
             &cfg,
@@ -849,6 +904,40 @@ mod tests {
             r#"{"error":{"message":"option 'dwd-adapter' is not allowed over HTTP"}}"#
         ));
         assert!(!is_http_option_disallowed("invalid request"));
+    }
+
+    #[test]
+    fn relayvsr_precision_is_scoped_to_the_current_job() {
+        use crate::tela::supervisor::for_upscaler;
+        for profile in ["w4a8", "nvfp4", "int8", "auto", "bf16"] {
+            let mut cfg = AppConfig::default();
+            cfg.quant_profile = profile.into();
+            for spec in ["relayvsr:detail=0.50", "RelayVSR-x4"] {
+                let task = for_upscaler(&cfg, spec);
+                let expected = if matches!(profile, "w4a8" | "nvfp4") { "int8" } else { profile };
+                assert_eq!(task.quant_profile, expected);
+                for (image, body) in [
+                    (true, json!({"refs":["a.png"], "upscaler":spec})),
+                    (false, json!({"videos":["a.mp4"], "options":[format!("upscaler={spec}")]}))
+                ] {
+                    let args = build_cli_render_args(&body, &task, Path::new("out"), image, None, None, None);
+                    assert!(!args.iter().any(|a| a == "dit=w4a8" || a == "dit=nvfp4"));
+                }
+            }
+            for other in ["", "seedvr2", "taomate_refvsr"] {
+                assert_eq!(for_upscaler(&cfg, other).quant_profile, profile);
+            }
+            assert_eq!(cfg.quant_profile, profile);
+        }
+    }
+
+    #[test]
+    fn relayvsr_precision_error_names_the_actual_setting() {
+        let hint = translate_common_error("tela: relayvsr: --quant dit only supports int8 or bf16");
+        for step in ["推理量化精度", "INT8 高画质", "保存并热重启引擎", "视频解码精度保持不变"] {
+            assert!(hint.contains(step));
+        }
+        assert_eq!(translate_common_error("relayvsr: other error"), "relayvsr: other error");
     }
 
     #[test]

@@ -5,8 +5,9 @@ import {
   type SharedTimelineShot
 } from '@pixlab-studio/studio'
 import type { SharedAudioClip, SharedAudioTrack, SharedAudioTrackRole } from '@pixlab-studio/types/shared'
-import { buildMediaUrl, telaApi } from '@/shared/lib/telaBridge'
+import { buildMediaUrl, copyTextToClipboard, telaApi } from '@/shared/lib/telaBridge'
 import {
+  createAssetId,
   createAudioClipId,
   createAudioTrack,
   createEmptyShot,
@@ -52,7 +53,7 @@ export const DirectorTimelineDock: React.FC<Props> = ({
     if (!project) return []
     return project.shots.map((shot) => {
       const take = getActiveShotTake(shot)
-      const live = liveJobs[shot.id]
+      const live = liveJobs[shot.id]?.projectId === project.id ? liveJobs[shot.id] : undefined
       const isRunning = Boolean(
         live &&
           (live.status === 'queued' ||
@@ -117,9 +118,6 @@ export const DirectorTimelineDock: React.FC<Props> = ({
   if (!project) return null
 
   const audioTracks = project.audioTracks || []
-  const anyRunning = Object.values(liveJobs).some(
-    (j) => j.status === 'queued' || j.status === 'in_progress' || j.status === 'saving'
-  )
 
   const handleAddShot = () => {
     const lastMode = project.shots[project.shots.length - 1]?.mode || 'r2v'
@@ -147,6 +145,15 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       ...src,
       id: createShotId(),
       title: `${src.title} 副本`,
+      trimStartSec: 0,
+      trimEndSec: 0,
+      startFrame: src.startFrame ? { ...src.startFrame } : null,
+      endFrame: src.endFrame ? { ...src.endFrame } : null,
+      refs: src.refs.map((a) => ({ ...a, id: createAssetId() })),
+      refVideos: src.refVideos.map((a) => ({ ...a, id: createAssetId() })),
+      refAudios: src.refAudios.map((a) => ({ ...a, id: createAssetId() })),
+      remakePins: src.remakePins.map((p) => ({ ...p, id: createAssetId() })),
+      loras: src.loras.map((l) => ({ ...l })),
       takes: [],
       activeTakeId: null
     }
@@ -232,6 +239,13 @@ export const DirectorTimelineDock: React.FC<Props> = ({
         sourceStartSec:
           shot.sourceStartSec != null ? Number((shot.sourceStartSec + durA).toFixed(2)) : null,
         continuityFromPrev: false,
+        startFrame: shot.startFrame ? { ...shot.startFrame } : null,
+        endFrame: shot.endFrame ? { ...shot.endFrame } : null,
+        refs: shot.refs.map((a) => ({ ...a, id: createAssetId() })),
+        refVideos: shot.refVideos.map((a) => ({ ...a, id: createAssetId() })),
+        refAudios: shot.refAudios.map((a) => ({ ...a, id: createAssetId() })),
+        remakePins: shot.remakePins.map((p) => ({ ...p, id: createAssetId() })),
+        loras: shot.loras.map((l) => ({ ...l })),
         takes: shot.takes.map((t) => ({ ...t })),
         activeTakeId: activeTake.id
       }
@@ -256,6 +270,13 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       sourceStartSec:
         shot.sourceStartSec != null ? Number((shot.sourceStartSec + durA).toFixed(2)) : null,
       continuityFromPrev: true,
+      startFrame: shot.startFrame ? { ...shot.startFrame } : null,
+      endFrame: shot.endFrame ? { ...shot.endFrame } : null,
+      refs: shot.refs.map((a) => ({ ...a, id: createAssetId() })),
+      refVideos: shot.refVideos.map((a) => ({ ...a, id: createAssetId() })),
+      refAudios: shot.refAudios.map((a) => ({ ...a, id: createAssetId() })),
+      remakePins: shot.remakePins.map((p) => ({ ...p, id: createAssetId() })),
+      loras: shot.loras.map((l) => ({ ...l })),
       takes: [],
       activeTakeId: null
     }
@@ -283,10 +304,18 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       pushToast('info', '至少保留一个分镜')
       return
     }
+    const delIdx = project.shots.findIndex((s) => s.id === shotId)
+    const neighborId =
+      shotId === activeShotId && delIdx >= 0
+        ? (project.shots[delIdx + 1]?.id ?? project.shots[delIdx - 1]?.id ?? null)
+        : null
     updateProject((p) => ({
       ...p,
       shots: p.shots.filter((s) => s.id !== shotId)
     }))
+    if (neighborId) {
+      setActiveShotId(neighborId)
+    }
   }
 
   const handleReorderShots = (fromIdx: number, toIdx: number) => {
@@ -329,44 +358,39 @@ export const DirectorTimelineDock: React.FC<Props> = ({
   }
 
   const handleDeleteAudioTrack = async (trackId: string) => {
-    const target = audioTracks.find((t) => t.id === trackId)
+    const projectId = project.id
+    const target = (useStudioStore.getState().activeProject?.audioTracks || []).find(
+      (t) => t.id === trackId
+    )
     if (!target) return
     const rels = Array.from(new Set(target.clips.map((c) => c.relPath)))
-    const nextProj = {
-      ...project,
-      audioTracks: audioTracks.filter((t) => t.id !== trackId)
-    }
-    updateProject(() => nextProj, true)
+    updateProject(
+      (p) => ({
+        ...p,
+        audioTracks: (p.audioTracks || []).filter((t) => t.id !== trackId)
+      }),
+      true
+    )
+    const latest = useStudioStore.getState().activeProject
     for (const rel of rels) {
-      if (!isProjectRelPathReferenced(nextProj, rel)) {
-        await telaApi.removeProjectFile(project.id, rel).catch(() => {})
+      if (latest && latest.id === projectId && !isProjectRelPathReferenced(latest, rel)) {
+        await telaApi.removeProjectFile(projectId, rel).catch(() => {})
       }
     }
     pushToast('info', `已移除音轨「${target.name}」`)
   }
 
   const handleImportAudioFilesToTrack = async (trackId?: string, insertAtSec?: number) => {
+    const projectId = project.id
     const files = await telaApi.pickMediaFiles('audio', true)
     if (!files.length) return
-
-    let targetTrackId = trackId
-    let createdTrack: DirectorAudioTrack | null = null
-    if (!targetTrackId) {
-      const existing = audioTracks.find((t) => !t.locked)
-      if (existing) {
-        targetTrackId = existing.id
-      } else {
-        createdTrack = createAudioTrack('sfx', audioTracks.length + 1)
-        targetTrackId = createdTrack.id
-      }
-    }
 
     let cursorSec = Math.max(0, insertAtSec ?? playheadBus.get().globalMovieSec)
     const newClips: DirectorAudioClip[] = []
 
     for (const fp of files) {
       try {
-        const res = await telaApi.importProjectMedia(project.id, fp, 'audio')
+        const res = await telaApi.importProjectMedia(projectId, fp, 'audio')
         const dur = Math.max(0.4, Number(res.media.durationSec) || 5)
         const rawName = (res.media.originalName || '音频').replace(/\.[^.]+$/, '')
         newClips.push({
@@ -390,16 +414,28 @@ export const DirectorTimelineDock: React.FC<Props> = ({
     }
 
     if (!newClips.length) return
-    const finalTrackId = targetTrackId!
+    const currentProj = useStudioStore.getState().activeProject
+    if (!currentProj || currentProj.id !== projectId) return
+
     updateProject((p) => {
-      const baseTracks = createdTrack
-        ? [...(p.audioTracks || []), createdTrack]
-        : [...(p.audioTracks || [])]
+      if (p.id !== projectId) return p
+      const existingTracks = p.audioTracks || []
+      const requested = trackId ? existingTracks.find((t) => t.id === trackId && !t.locked) : null
+      const fallback = existingTracks.find((t) => !t.locked)
+      const target = requested || fallback
+      if (target) {
+        return {
+          ...p,
+          audioTracks: existingTracks.map((t) =>
+            t.id === target.id ? { ...t, clips: [...t.clips, ...newClips] } : t
+          )
+        }
+      }
+      const created = createAudioTrack('sfx', existingTracks.length + 1)
+      created.clips = [...newClips]
       return {
         ...p,
-        audioTracks: baseTracks.map((t) =>
-          t.id === finalTrackId ? { ...t, clips: [...t.clips, ...newClips] } : t
-        )
+        audioTracks: [...existingTracks, created]
       }
     }, true)
     pushToast('success', `已将 ${newClips.length} 段音频添加到音轨`)
@@ -479,15 +515,19 @@ export const DirectorTimelineDock: React.FC<Props> = ({
   }
 
   const handleDeleteAudioClip = async (trackId: string, clip: SharedAudioClip) => {
-    const nextProj = {
-      ...project,
-      audioTracks: audioTracks.map((t) =>
-        t.id === trackId ? { ...t, clips: t.clips.filter((c) => c.id !== clip.id) } : t
-      )
-    }
-    updateProject(() => nextProj, true)
-    if (!isProjectRelPathReferenced(nextProj, clip.relPath)) {
-      await telaApi.removeProjectFile(project.id, clip.relPath).catch(() => {})
+    const projectId = project.id
+    updateProject(
+      (p) => ({
+        ...p,
+        audioTracks: (p.audioTracks || []).map((t) =>
+          t.id === trackId ? { ...t, clips: t.clips.filter((c) => c.id !== clip.id) } : t
+        )
+      }),
+      true
+    )
+    const latest = useStudioStore.getState().activeProject
+    if (latest && latest.id === projectId && !isProjectRelPathReferenced(latest, clip.relPath)) {
+      await telaApi.removeProjectFile(projectId, clip.relPath).catch(() => {})
     }
   }
 
@@ -497,7 +537,7 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       fps={project.canvas.fps || 24}
       shots={sharedShots}
       activeShotId={activeShotId}
-      anyRunning={anyRunning}
+      anyRunning={false} // Submission is always available. The queue serializes GPU work.
       playback={playback}
       playheadBus={playheadBus}
       canUseContinuity={true}
@@ -574,10 +614,10 @@ export const DirectorTimelineDock: React.FC<Props> = ({
       onCopyShotPrompt={(shotId) => {
         const target = project.shots.find((s) => s.id === shotId)
         if (!target?.prompt) return
-        void navigator.clipboard
-          .writeText(target.prompt)
-          .then(() => pushToast('success', '已复制该分镜提示词'))
-          .catch(() => {})
+        void copyTextToClipboard(target.prompt).then((ok) => {
+          if (ok) pushToast('success', '已复制该分镜提示词')
+          else pushToast('error', '复制失败，请手动选中复制')
+        })
       }}
       onSubmitBatchScript={handleSubmitScript}
       onResetLayout={onResetLayout}

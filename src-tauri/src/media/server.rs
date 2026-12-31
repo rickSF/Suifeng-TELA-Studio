@@ -1,11 +1,12 @@
+// Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 //! 本地 loopback 流式媒体 HTTP 服务：
 //! 完整支持 HTTP 206 Partial Content (Range) 秒拖 MP4，彻底告别 base64 与全量读盘。
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -20,14 +21,41 @@ use sha2::{Digest, Sha256};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
-use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::paths::AppPaths;
-use crate::process::hide_window_tokio;
+use crate::mcp::access::constant_time_eq_secret;
+use crate::paths::{verify_path_within_dir, AppPaths};
+use crate::process::silent_tokio_cmd;
+
+const MAX_CONCURRENT_MEDIA_FFMPEG: usize = 3;
+const THUMB_TIMEOUT_SECS: u64 = 30;
+const COMPAT_PREVIEW_TIMEOUT_SECS: u64 = 300;
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct MediaServerState {
@@ -35,6 +63,7 @@ struct MediaServerState {
     ffmpeg_bin: PathBuf,
     token: String,
     transcode_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    ffmpeg_sem: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +106,7 @@ impl LocalMediaServer {
             ffmpeg_bin,
             token,
             transcode_locks: Arc::new(Mutex::new(HashMap::new())),
+            ffmpeg_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_MEDIA_FFMPEG)),
         });
         let cors = CorsLayer::new()
             .allow_origin(Any)
@@ -105,7 +135,7 @@ impl LocalMediaServer {
             paths.root_dir.clone(),
             paths.ffmpeg_bin.clone(),
             token.clone(),
-        );
+        ).merge(crate::compute::router(addr.to_string(), false));
 
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -125,34 +155,92 @@ impl LocalMediaServer {
     }
 }
 
+fn snap_thumb_width(raw: u32) -> u32 {
+    if raw <= 240 {
+        240
+    } else if raw <= 480 {
+        480
+    } else if raw <= 720 {
+        720
+    } else {
+        960
+    }
+}
+
+fn sanitize_media_rel_path(raw: &str) -> Option<(String, PathBuf)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(':') {
+        return None;
+    }
+    let cleaned = trimmed.replace('\\', "/");
+    if cleaned.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut buf = PathBuf::new();
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() {
+                    return None;
+                }
+                parts.push(s.to_string());
+                buf.push(seg);
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some((parts.join("/"), buf))
+}
+
 async fn serve_media_file(
     State(state): State<Arc<MediaServerState>>,
     Query(q): Query<MediaQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if q.token != state.token {
+    if !constant_time_eq_secret(&q.token, &state.token) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
-    let cleaned = q.path.trim().replace('\\', "/");
-    if cleaned.is_empty()
-        || cleaned.starts_with('/')
-        || cleaned.contains("..")
-        || cleaned.contains(':')
-    {
+    let Some((cleaned, rel_buf)) = sanitize_media_rel_path(&q.path) else {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
-    }
+    };
 
     // 仅允许读取便携根目录下的 projects / outputs / data/live_preview，以及角色固定卡缩略图（仅限图片扩展名）
-    let allowed = cleaned.starts_with("projects/")
-        || cleaned.starts_with("outputs/")
-        || cleaned.starts_with("data/live_preview/")
-        || (cleaned.starts_with("models/refmods/") && is_image_path(Path::new(&cleaned)));
-    if !allowed {
+    let allowed_sub: Option<&str> = if cleaned.starts_with("projects/") {
+        Some("projects")
+    } else if cleaned.starts_with("outputs/") {
+        Some("outputs")
+    } else if cleaned.starts_with("data/live_preview/") {
+        Some("data/live_preview")
+    } else if cleaned.starts_with("models/refmods/") && is_image_path(Path::new(&cleaned)) {
+        Some("models/refmods")
+    } else {
+        None
+    };
+    let Some(allowed_sub) = allowed_sub else {
+        return (StatusCode::FORBIDDEN, "forbidden path").into_response();
+    };
+
+    let full_path = state.root_dir.join(&rel_buf);
+    let sub_root = state.root_dir.join(allowed_sub);
+    if verify_path_within_dir(&full_path, &sub_root).is_err() {
         return (StatusCode::FORBIDDEN, "forbidden path").into_response();
     }
 
-    let full_path = state.root_dir.join(&cleaned);
+    // A linked models folder is supported, but a linked workspace media root must
+    // never grant access to arbitrary files outside its declared subdirectory.
+    if allowed_sub != "models/refmods" && !state.root_dir.canonicalize().ok()
+        .zip(full_path.canonicalize().ok())
+        .is_some_and(|(root, file)| file.starts_with(root.join(allowed_sub)))
+    {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
     let orig_meta = match tokio::fs::metadata(&full_path).await {
         Ok(m) if m.is_file() => m,
         _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
@@ -164,7 +252,7 @@ async fn serve_media_file(
     let serve_path = if q.thumb.unwrap_or(0) != 0
         && (is_image_path(&full_path) || is_video_path(&full_path))
     {
-        let max_w = q.w.unwrap_or(480).clamp(120, 960);
+        let max_w = snap_thumb_width(q.w.unwrap_or(480));
         ensure_media_thumbnail(&state, &cleaned, &full_path, &orig_meta, max_w)
             .await
             .unwrap_or_else(|| full_path.clone())
@@ -284,7 +372,7 @@ fn detect_ffmpeg_bin(root_dir: &Path) -> PathBuf {
         if bundled.is_file() {
             return bundled;
         }
-        return PathBuf::from("ffmpeg.exe");
+        PathBuf::from("ffmpeg.exe")
     }
     #[cfg(not(windows))]
     {
@@ -359,59 +447,95 @@ async fn ensure_media_thumbnail(
     let lock_key = format!("th:{key}:{max_w}");
     let file_lock = {
         let mut map = state.transcode_locks.lock().await;
-        map.entry(lock_key)
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(lock_key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     };
-    let _guard = file_lock.lock().await;
-    if dst_path.is_file() {
-        return Some(dst_path);
-    }
-
-    if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
-        return None;
-    }
-
-    let tmp_path = cache_dir.join(format!("th_{key}_{max_w}.tmp.jpg"));
-    let scale_vf = format!(
-        "scale='min({max_w},iw)':'min({max_w},ih)':force_original_aspect_ratio=decrease"
-    );
-
-    let run_once = |seek_sec: Option<&str>| {
-        let mut cmd = Command::new(&state.ffmpeg_bin);
-        hide_window_tokio(&mut cmd);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-        if let Some(ss) = seek_sec {
-            cmd.args(["-ss", ss]);
-        }
-        cmd.arg("-i")
-            .arg(src_path)
-            .args(["-frames:v", "1", "-vf", &scale_vf, "-q:v", "4"])
-            .arg(&tmp_path);
-        cmd
-    };
-
-    let ok = if is_vid {
-        let first = run_once(Some("0.15")).status().await.map(|s| s.success()).unwrap_or(false);
-        if first && tmp_path.is_file() {
-            true
+    let result = {
+        let _guard = file_lock.lock().await;
+        if dst_path.is_file() {
+            Some(dst_path.clone())
+        } else if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
+            None
         } else {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            run_once(None).status().await.map(|s| s.success()).unwrap_or(false) && tmp_path.is_file()
+            let _sem_permit = state.ffmpeg_sem.acquire().await.ok()?;
+            if dst_path.is_file() {
+                Some(dst_path.clone())
+            } else {
+                let attempt_id = &Uuid::new_v4().simple().to_string()[..8];
+                let tmp_path = cache_dir.join(format!("th_{key}_{max_w}.{attempt_id}.tmp.jpg"));
+                let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+                let scale_vf = format!(
+                    "scale='min({max_w},iw)':'min({max_w},ih)':force_original_aspect_ratio=decrease"
+                );
+
+                let run_once = |seek_sec: Option<&str>| {
+                    let mut cmd = silent_tokio_cmd(&state.ffmpeg_bin);
+                    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+                    if let Some(ss) = seek_sec {
+                        cmd.args(["-ss", ss]);
+                    }
+                    cmd.arg("-i")
+                        .arg(src_path)
+                        .args(["-frames:v", "1", "-vf", &scale_vf, "-q:v", "4"])
+                        .arg(&tmp_path);
+                    cmd
+                };
+
+                let timeout_dur = Duration::from_secs(THUMB_TIMEOUT_SECS);
+                let ok = if is_vid {
+                    let first = tokio::time::timeout(timeout_dur, run_once(Some("0.15")).status())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if first && tmp_path.is_file() {
+                        true
+                    } else {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        tokio::time::timeout(timeout_dur, run_once(None).status())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|s| s.success())
+                            .unwrap_or(false)
+                            && tmp_path.is_file()
+                    }
+                } else {
+                    tokio::time::timeout(timeout_dur, run_once(None).status())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                        && tmp_path.is_file()
+                };
+
+                if ok && tokio::fs::rename(&tmp_path, &dst_path).await.is_ok() {
+                    tmp_guard.disarm();
+                    Some(dst_path)
+                } else {
+                    None
+                }
+            }
         }
-    } else {
-        run_once(None).status().await.map(|s| s.success()).unwrap_or(false) && tmp_path.is_file()
     };
 
-    if !ok {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
+    {
+        let mut map = state.transcode_locks.lock().await;
+        if map
+            .get(&lock_key)
+            .map(|v| Arc::strong_count(v) <= 2)
+            .unwrap_or(false)
+        {
+            map.remove(&lock_key);
+        }
     }
-    if tokio::fs::rename(&tmp_path, &dst_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
-    }
-    Some(dst_path)
+    result
 }
 
 /// 按内容标识（相对路径 + 体积 + 修改时间）将超分 4K/8K 视频流式转码为浏览器 100% 兼容预览件（落盘缓存，零 base64）
@@ -441,74 +565,91 @@ async fn ensure_compat_video_preview(
         return Some(dst_path);
     }
 
+    let lock_key = format!("pv:{key}");
     let file_lock = {
         let mut map = state.transcode_locks.lock().await;
-        map.entry(key.to_string())
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(lock_key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     };
-    let _guard = file_lock.lock().await;
-    if dst_path.is_file() {
-        return Some(dst_path);
-    }
+    let result = {
+        let _guard = file_lock.lock().await;
+        if dst_path.is_file() {
+            Some(dst_path.clone())
+        } else if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
+            None
+        } else {
+            let _sem_permit = state.ffmpeg_sem.acquire().await.ok()?;
+            if dst_path.is_file() {
+                Some(dst_path.clone())
+            } else {
+                let attempt_id = &Uuid::new_v4().simple().to_string()[..8];
+                let tmp_path = cache_dir.join(format!("pv_{key}.{attempt_id}.tmp.mp4"));
+                let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+                let mut cmd = silent_tokio_cmd(&state.ffmpeg_bin);
+                cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                    .arg(src_path)
+                    .args([
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a:0?",
+                        "-vf",
+                        "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "18",
+                        "-profile:v",
+                        "high",
+                        "-level:v",
+                        "5.1",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                    ])
+                    .arg(&tmp_path);
 
-    if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
-        return None;
-    }
+                let status = tokio::time::timeout(
+                    Duration::from_secs(COMPAT_PREVIEW_TIMEOUT_SECS),
+                    cmd.status(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
 
-    let tmp_path = cache_dir.join(format!("pv_{key}.tmp.mp4"));
-    let mut cmd = Command::new(&state.ffmpeg_bin);
-    hide_window_tokio(&mut cmd);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-    ])
-    .arg(src_path)
-    .args([
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-vf",
-        "scale='min(2560,iw)':'min(2560,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-profile:v",
-        "high",
-        "-level:v",
-        "5.1",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-    ])
-    .arg(&tmp_path);
-
-    let status = match cmd.status().await {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return None;
+                if status.map(|s| s.success()).unwrap_or(false)
+                    && tmp_path.is_file()
+                    && tokio::fs::rename(&tmp_path, &dst_path).await.is_ok()
+                {
+                    tmp_guard.disarm();
+                    Some(dst_path)
+                } else {
+                    None
+                }
+            }
         }
     };
-    if !status.success() || !tmp_path.is_file() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
+
+    {
+        let mut map = state.transcode_locks.lock().await;
+        if map
+            .get(&lock_key)
+            .map(|v| Arc::strong_count(v) <= 2)
+            .unwrap_or(false)
+        {
+            map.remove(&lock_key);
+        }
     }
-    if tokio::fs::rename(&tmp_path, &dst_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
-    }
-    Some(dst_path)
+    result
 }

@@ -15,9 +15,10 @@ use crate::tela::doctor::{is_special_non_style_lora, validate_upscaler_ready, Mo
 
 pub use dimensions::{
     compute_canvas_dimensions, compute_image_dimensions, is_4bit_model, is_fasth3_model,
-    sanitize_sampler, snap_minimax_frames, AUTO_WINDOW_TRIGGER_FRAMES, DEFAULT_AUTO_WINDOW_FRAMES,
-    DEFAULT_AUTO_WINDOW_OVERLAP, DEFAULT_CFG_GUIDANCE, DEFAULT_NEGATIVE_PROMPT, MAX_MINIMAX_FRAMES,
-    MAX_SHOT_DURATION_SEC, PIKA_FLEX_KNOTS, VIGGLE_REMAKE_KNOTS,
+    sanitize_sampler, snap_minimax_frames, snap_window_frames, snap_window_overlap,
+    AUTO_WINDOW_TRIGGER_FRAMES, DEFAULT_AUTO_WINDOW_FRAMES, DEFAULT_AUTO_WINDOW_OVERLAP,
+    DEFAULT_CFG_GUIDANCE, DEFAULT_NEGATIVE_PROMPT, MAX_MINIMAX_FRAMES, MAX_SHOT_DURATION_SEC,
+    PIKA_FLEX_KNOTS, VIGGLE_REMAKE_KNOTS,
 };
 use dimensions::{is_multistep_sampler, supports_liteca_sampler, supports_spectral_sampler};
 use mentions::{
@@ -118,10 +119,19 @@ pub fn compile_shot_video_request(
         return Err(AppError::msg("请先填写该分镜的画面描述提示词"));
     }
 
+    let has_source_vid =
+        source_video_abs_path.is_some() && (shot.mode == "v2v" || shot.mode == "rv2v");
     let (m_imgs, m_vids, m_auds) = extract_mentioned_slots(&raw_prompt);
     let (img_rels, img_map) = select_and_compact(&project.shared.images, &shot.refs, &m_imgs, 9);
-    let (vid_rels, vid_map) =
-        select_and_compact(&project.shared.videos, &shot.ref_videos, &m_vids, 3);
+    let vid_limit = if has_source_vid { 2 } else { 3 };
+    let (vid_rels, mut vid_map) =
+        select_and_compact(&project.shared.videos, &shot.ref_videos, &m_vids, vid_limit);
+    // v2v / rv2v 模式下源视频将占据 videos[0] (<Video 1>)，其余参考视频槽位统一顺移 +1，避免引用错位与超过 3 段上限
+    if has_source_vid {
+        for v in vid_map.values_mut() {
+            *v += 1;
+        }
+    }
     let (aud_rels, aud_map) =
         select_and_compact(&project.shared.audios, &shot.ref_audios, &m_auds, 3);
 
@@ -138,8 +148,8 @@ pub fn compile_shot_video_request(
         abs_images.push(apply_ref_image_size_suffix(p, &shot.ref_image_size));
     }
     let mut abs_videos: Vec<String> = Vec::new();
-    if let Some(sv) = source_video_abs_path {
-        if shot.mode == "v2v" || shot.mode == "rv2v" {
+    if has_source_vid {
+        if let Some(sv) = source_video_abs_path {
             abs_videos.push(sv.to_string());
         }
     }
@@ -177,6 +187,11 @@ pub fn compile_shot_video_request(
     } else {
         None
     };
+    if shot.dub_mode && dub_src.is_none() {
+        return Err(AppError::msg(
+            "无损配音模式需要先在「视频重绘」中导入源视频或挂载至少 1 段参考视频",
+        ));
+    }
     let has_dub = dub_src.is_some();
 
     let has_refmod = shot
@@ -344,12 +359,17 @@ pub fn compile_shot_video_request(
     let mut effective_steps = project.pipeline.steps;
     let mut effective_sampler = sanitize_sampler(&project.pipeline.sampler);
     let mut applied_any_lora = false;
+    let mut applied_turbo_lora = false;
     let mut applied_dwd_adapter = false;
     let mut use_explicit_knots = false;
     let mut has_shift_opt = false;
     let mut has_spark_opt = false;
 
     // 局部重绘蒙版与人脸修复（TELA --mask 必须配套 --canvas，且不可与 --dub 同时开启）
+    if shot.facefix && (has_dub || has_first_or_last_frame || shot.remake_enabled
+        || shot.mask_rel_path.as_deref().is_none_or(|s|s.trim().is_empty())) {
+        return Err(AppError::msg("人脸精修需要蒙版。请移除首尾帧、定锚，关闭换装和仅配音，或关闭人脸精修后再生成"));
+    }
     let mut has_mask = false;
     let mut has_facefix = false;
     if !has_dub {
@@ -371,25 +391,26 @@ pub fn compile_shot_video_request(
                     .and_then(|t| abs_str(paths, &t.rel_path).ok())
             };
 
-            if let Some(canvas_path) = canvas_abs {
-                let mask_abs = abs_str(paths, mask_rel)?;
-                let mut mask_spec = mask_abs;
-                if shot.mask_grow > 0 {
-                    mask_spec.push_str(&format!(":grow={}", shot.mask_grow.min(128)));
-                }
-                if shot.mask_feather > 0 {
-                    mask_spec.push_str(&format!(":feather={}", shot.mask_feather.min(256)));
-                }
-                options.push(format!("canvas={canvas_path}"));
-                options.push(format!("mask={mask_spec}"));
-                options.push(format!("denoise={:.2}", shot.mask_denoise.clamp(0.05, 1.0)));
-                // TELA 要求 --facefix 不得与 --remake / --first-frame / --last-frame / --pins / --dub 同时开启
-                if shot.facefix && !shot.remake_enabled && !has_first_or_last_frame {
-                    options.push("facefix=on".to_string());
-                    has_facefix = true;
-                }
-                has_mask = true;
+            let canvas_path = canvas_abs.ok_or_else(|| {
+                AppError::msg("局部蒙版重绘需要先设置首帧图、导入源视频或先生成一版基础成片作为底图")
+            })?;
+            let mask_abs = abs_str(paths, mask_rel)?;
+            let mut mask_spec = mask_abs;
+            if shot.mask_grow > 0 {
+                mask_spec.push_str(&format!(":grow={}", shot.mask_grow.min(128)));
             }
+            if shot.mask_feather > 0 {
+                mask_spec.push_str(&format!(":feather={}", shot.mask_feather.min(256)));
+            }
+            options.push(format!("canvas={canvas_path}"));
+            options.push(format!("mask={mask_spec}"));
+            options.push(format!("denoise={:.2}", shot.mask_denoise.clamp(0.05, 1.0)));
+            // TELA 要求 --facefix 不得与 --remake / --first-frame / --last-frame / --pins / --dub 同时开启
+            if shot.facefix && !shot.remake_enabled && !has_first_or_last_frame {
+                options.push("facefix=on".to_string());
+                has_facefix = true;
+            }
+            has_mask = true;
         }
     }
 
@@ -457,25 +478,25 @@ pub fn compile_shot_video_request(
         has_controlnet = true;
     }
 
-    // 超长镜自动滑窗：单镜超过 15s（362 帧）且未手动指定单窗帧数时，自动开启滑窗长镜（恒定显存）
-    let auto_windowing = project.pipeline.window_frames == 0
-        && frames > AUTO_WINDOW_TRIGGER_FRAMES
-        && !has_dub
-        && !has_mask
-        && !has_controlnet;
-    let effective_window_frames = if project.pipeline.window_frames > 0 && !has_controlnet {
-        project.pipeline.window_frames
+    // 超长镜自动滑窗：单镜超过 15s（362 帧）且未手动指定单窗帧数时，自动开启滑窗长镜（恒定显存）；
+    // 手动滑窗同样遵守 dub / mask / controlnet / remake 互斥，并按 17k+5 网格对齐，且仅当总帧数超过单窗时生效。
+    let windowing_allowed = !has_dub && !has_mask && !has_controlnet && !shot.remake_enabled;
+    let auto_windowing =
+        project.pipeline.window_frames == 0 && frames > AUTO_WINDOW_TRIGGER_FRAMES && windowing_allowed;
+    let effective_window_frames = if project.pipeline.window_frames > 0 && windowing_allowed {
+        snap_window_frames(project.pipeline.window_frames, frames)
     } else if auto_windowing {
         DEFAULT_AUTO_WINDOW_FRAMES
     } else {
         0
     };
     let effective_window_overlap = if effective_window_frames > 0 {
-        if project.pipeline.window_overlap > 0 {
+        let raw_ov = if project.pipeline.window_overlap > 0 {
             project.pipeline.window_overlap
         } else {
             DEFAULT_AUTO_WINDOW_OVERLAP
-        }
+        };
+        snap_window_overlap(raw_ov, effective_window_frames)
     } else {
         0
     };
@@ -498,8 +519,12 @@ pub fn compile_shot_video_request(
             options.push("keyframe-until=0.9".to_string());
         }
     } else if is_fasth3 {
-        effective_steps = 8;
-        effective_sampler = "euler";
+        if project.pipeline.preset == "turbo_draft" {
+            effective_steps = 8;
+            effective_sampler = "euler";
+        } else {
+            effective_steps = effective_steps.clamp(2, 20);
+        }
     } else if project.pipeline.use_turbo_lora {
         let engine = project.pipeline.turbo_engine.as_str();
         let can_use_dwd = !has_windowing && !has_dub && !shot.remake_enabled;
@@ -553,8 +578,12 @@ pub fn compile_shot_video_request(
             if let Some(lora_name) = turbo_lora {
                 let low_lora = lora_name.to_ascii_lowercase();
                 if low_lora.contains("anyflow2") {
-                    effective_steps = 4;
-                    effective_sampler = "euler";
+                    if project.pipeline.preset == "turbo_draft" {
+                        effective_steps = 4;
+                        effective_sampler = "euler";
+                    } else {
+                        effective_steps = effective_steps.clamp(2, 20);
+                    }
                     options.push("shift=12/3".to_string());
                     options.push("spark=on".to_string());
                     has_shift_opt = true;
@@ -581,12 +610,13 @@ pub fn compile_shot_video_request(
                 let mode = if use_branch_lora { "branch" } else { "fold" };
                 options.push(format!("lora={lora_name}:{strength:.2}:{mode}"));
                 applied_any_lora = true;
+                applied_turbo_lora = true;
             }
         }
     }
 
-    // 用户自定义分镜风格 LoRA（自动过滤 DWD/CodecOPSD/TaoMate 特殊适配器防止误挂载崩溃）
-    if !applied_dwd_adapter {
+    // 用户自定义分镜风格 LoRA（自动过滤 DWD/CodecOPSD/TaoMate 特殊适配器；Viggle Remake 强制保持 lora=none）
+    if !applied_dwd_adapter && !shot.remake_enabled {
         for l in &shot.loras {
             if l.active && !l.name.trim().is_empty() && !is_special_non_style_lora(&l.name) {
                 let mode = if use_branch_lora || l.mode == "branch" {
@@ -605,7 +635,7 @@ pub fn compile_shot_video_request(
         }
     }
 
-    // CodecOPSD 参考视频加速（仅在存在参考视频、Ref2VA 模型且无 ControlNet/滑窗/DWD 冲突时启用）
+    // CodecOPSD 参考视频加速（仅在存在参考视频、Ref2VA 模型且无 ControlNet/滑窗/DWD/配音冲突时启用）
     if project.pipeline.codec_opsd
         && is_ref2va_model
         && !abs_videos.is_empty()
@@ -613,6 +643,7 @@ pub fn compile_shot_video_request(
         && !has_windowing
         && !applied_dwd_adapter
         && !shot.remake_enabled
+        && !has_dub
     {
         if let Some(codec_lora) = &inv.default_codecopsd {
             options.push(format!("lora={codec_lora}:1.00:ref"));
@@ -626,9 +657,9 @@ pub fn compile_shot_video_request(
         options.push("lora=none".to_string());
     }
 
-    // 滑窗长镜模式强制 CFG=1.0；若原配置依赖 CFG>1.0 且未启用任何 LoRA（且非 FastH3/Remake），自动补装对应的 CFG-Free 蒸馏 Turbo LoRA
+    // 滑窗长镜模式强制 CFG=1.0；若原配置依赖 CFG>1.0 且未启用蒸馏 Turbo LoRA（即使存在风格 LoRA），自动补装对应的 CFG-Free 蒸馏 Turbo LoRA
     if has_windowing
-        && !applied_any_lora
+        && !applied_turbo_lora
         && !applied_dwd_adapter
         && !is_fasth3
         && !shot.remake_enabled
@@ -657,6 +688,8 @@ pub fn compile_shot_video_request(
                 effective_sampler = "euler";
                 options.push("shift=12/3".to_string());
                 options.push("spark=on".to_string());
+                has_shift_opt = true;
+                has_spark_opt = true;
             } else if low_lora.contains("8step") {
                 effective_steps = 8;
                 effective_sampler = "euler";
@@ -806,14 +839,17 @@ pub fn compile_shot_video_request(
         && !has_dub
         && !has_extend
     {
-        if let Some(lu) = &inv.default_latent_upscaler_3d {
-            if has_controlnet {
-                if !applied_dwd_adapter {
-                    options.push(format!("latent-upscaler={lu}:x2"));
-                }
-            } else {
-                options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
+        let lu = inv.default_latent_upscaler_3d.as_deref().ok_or_else(|| {
+            AppError::msg(
+                "未检测到 MiniMax-H3 3D 潜空间放大器权重，请先前往「模型中心」安装或关闭潜空间放大",
+            )
+        })?;
+        if has_controlnet {
+            if !applied_dwd_adapter {
+                options.push(format!("latent-upscaler={lu}:x2"));
             }
+        } else {
+            options.push(format!("latent-upscaler={lu}:x2:denoise=0.5"));
         }
     }
 

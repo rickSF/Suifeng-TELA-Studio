@@ -5,3 +5,10 @@
 *.png binary
 *.ico binary
 *.icns binary
+
+# Preserve the checked bytes of platform scripts and unified diffs.
+cloud/** -text
+cloud/installers/breeze-linux/lock-cp*.json -text whitespace=cr-at-eol
+configs/cloud-models.json -text whitespace=cr-at-eol
+configs/breeze-model.json -text
+tools/breeze/design.py text eol=lf

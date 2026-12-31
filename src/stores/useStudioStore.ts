@@ -1,7 +1,14 @@
 // Modified by rickSF for Suifeng TELA Studio. See NOTICE and CHANGELOG.md.
 import { create } from 'zustand'
+import { initQueue, enqueue, useQueue, current, pending, removesQueuedShot, shotSnapshot, stopCurrent, liveFor } from './renderQueue'
 import { toast } from 'sonner'
-import { configureMediaServer, isTauriRuntime, telaApi } from '@/shared/lib/telaBridge'
+import { reloadStudio, resumeChenYu } from '@/shared/lib/compute'
+import {
+  configureMediaServer,
+  isTauriRuntime,
+  reconnectSseIfNeeded,
+  telaApi
+} from '@/shared/lib/telaBridge'
 import {
   createAssetId,
   createEmptyShot,
@@ -31,12 +38,27 @@ import type {
 } from '@/shared/types/director'
 
 export type AppViewMode = 'home' | 'project'
-export type HomeSection = 'projects' | 'quick' | 'audio' | 'mv' | 'history' | 'models' | 'settings' | 'about'
+export type HomeSection = 'projects' | 'quick' | 'professional' | 'audio' | 'mv' | 'tools' | 'queue' | 'history' | 'models' | 'settings' | 'about'
 
 export interface ToastItem {
   id: string
   kind: 'info' | 'success' | 'error'
   message: string
+}
+
+// Shared by the inspector and every director queue entry, including multi-shot batches.
+export function faceFixBlocker(shot: DirectorShot, project: DirectorProject): string | null {
+  if (shot.dubMode) return '请先关闭「保留原画面，仅生成配音」，人脸精修需要重新绘制画面。'
+  if (shot.remakeEnabled) return '请先关闭「人物换装 / 视频编辑重制」及其关键帧定锚，再使用人脸精修。'
+  if (((shot.mode === 'i2v' || shot.mode === 'fl2v') && shot.startFrame) ||
+      (shot.mode === 'fl2v' && shot.endFrame)) {
+    return '人脸精修和首尾帧不能同时使用。请移除首尾帧，改用「视频重绘」导入源视频，或到「创作工具」单独修图。'
+  }
+  const hasSource = (shot.mode === 'v2v' || shot.mode === 'rv2v') && project.sourceTimeline.clips.length > 0
+  if (!shot.startFrame && !hasSource && !shot.takes.length) {
+    return '请在「视频重绘」中导入源视频，或先生成样片，再绘制蒙版。'
+  }
+  return shot.maskRelPath?.trim() ? null : '请先绘制并应用局部重绘蒙版，圈出需要精修的人脸。'
 }
 
 const MAX_UNDO_DEPTH = 30
@@ -54,9 +76,28 @@ function classifyFilePath(path: string): DirectorAssetKind | null {
   return null
 }
 
+export interface QuickDraftExtraFields {
+  refmodId?: string | null
+  refmodStrength?: number | null
+  upscaleScale?: number | null
+  upscaleColorFix?: 'lab' | 'wavelet' | 'adain' | 'off' | null
+  upscaleNoise?: number | null
+  upscaleTile?: number | null
+  upscaleTileOverlap?: number | null
+  upscaleBatch?: number | null
+  upscaleOverlap?: number | null
+  upscaleDetail?: number | null
+  upscaleInterval?: number | null
+  upscaleSteps?: 1 | 2 | null
+}
+
+export type ExtendedQuickDraftPrefill = QuickDraftPrefill & QuickDraftExtraFields
+
 interface StudioState {
   initialized: boolean
   initializing: boolean
+  resumingChenYu: boolean
+  bootstrapError: string | null
   viewMode: AppViewMode
   homeSection: HomeSection
   paths: AppPathsInfo | null
@@ -67,7 +108,6 @@ interface StudioState {
   projects: DirectorProjectSummary[]
   activeProject: DirectorProject | null
   activeShotId: string | null
-  mvBatchProjectId: string | null
   dirty: boolean
   saving: boolean
 
@@ -81,18 +121,18 @@ interface StudioState {
   downloads: Record<string, DownloadProgressEvent>
   historyCount: number
   historyRevision: number
-  quickPrefill: QuickDraftPrefill | null
+  quickPrefill: ExtendedQuickDraftPrefill | null
 
   // 编辑器交互桥梁：由 AssetBin 点击插入 @ 芯片
   pendingMentionInsert: { tag: string; nonce: number } | null
 
   // 初始化与导航动作
   bootstrap: () => Promise<void>
-  refreshDoctor: () => Promise<void>
+  refreshDoctor: (strict?: boolean) => Promise<void>
   refreshEngineStatus: () => Promise<void>
-  refreshModels: () => Promise<void>
+  refreshModels: (strict?: boolean) => Promise<void>
   refreshHistoryCount: () => Promise<void>
-  applyQuickPrefill: (prefill: Omit<QuickDraftPrefill, 'nonce'>) => void
+  applyQuickPrefill: (prefill: Omit<ExtendedQuickDraftPrefill, 'nonce'>) => Promise<boolean>
   clearQuickPrefill: () => void
   setHomeSection: (section: HomeSection) => void
   goHome: (section?: HomeSection) => Promise<void>
@@ -106,8 +146,8 @@ interface StudioState {
   // 项目与分镜动作
   refreshProjects: () => Promise<void>
   openProject: (projectId: string) => Promise<void>
-  createProject: (title?: string, template?: string, aspectRatio?: string) => Promise<void>
-  renameProject: (projectId: string, title: string) => Promise<void>
+  createProject: (title?: string, template?: string, aspectRatio?: string) => Promise<boolean>
+  renameProject: (projectId: string, title: string) => Promise<boolean>
   duplicateProject: (projectId: string) => Promise<void>
   deleteProject: (projectId: string) => Promise<void>
   importProjectPackAndOpen: () => Promise<void>
@@ -120,6 +160,7 @@ interface StudioState {
   setActiveShotId: (shotId: string | null) => void
   updateActiveShot: (updater: (shot: DirectorShot) => DirectorShot) => void
   requestInsertMention: (tag: string) => void
+  clearPendingMentionInsert: () => void
 
   // 渲染与模型下载动作
   runShot: (shotId: string) => Promise<void>
@@ -147,6 +188,8 @@ const INITIAL_ROUTE = parseStudioRoute()
 export const useStudioStore = create<StudioState>((set, get) => ({
   initialized: false,
   initializing: false,
+  resumingChenYu: false,
+  bootstrapError: null,
   viewMode: 'home',
   homeSection: INITIAL_ROUTE.viewMode === 'home' ? INITIAL_ROUTE.homeSection : 'projects',
   paths: null,
@@ -157,7 +200,6 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   projects: [],
   activeProject: null,
   activeShotId: null,
-  mvBatchProjectId: null,
   dirty: false,
   saving: false,
 
@@ -175,6 +217,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   pendingMentionInsert: null,
 
   pushToast: (kind, message) => {
+    // Older compute services can still return the raw engine error.
+    if (kind === 'error' && /relayvsr/i.test(message) &&
+        (/quant\s+dit only supports int8 or bf16/i.test(message) || message.includes('RelayVSR 放大不支持当前推理精度'))) {
+      toast.error('RelayVSR 放大需要 INT8 或 BF16', {
+        description: '在「系统设置 → 显存与性能」将第二项「推理量化精度」改为「INT8 高画质」，点击「保存并热重启引擎」后重试。「视频解码精度」无需修改。',
+        duration: 16000,
+        closeButton: true
+      })
+      return
+    }
     if (kind === 'success') toast.success(message)
     else if (kind === 'error') toast.error(message)
     else toast.info(message)
@@ -189,7 +241,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  applyQuickPrefill: (prefill) => {
+  applyQuickPrefill: async (prefill) => {
+    const leavingProject = get().viewMode === 'project' || Boolean(get().activeProject)
+    if (leavingProject && (get().dirty || get().saving)) {
+      const projectId = get().activeProject?.id
+      await get().flushSave()
+      if (get().activeProject?.id !== projectId || get().dirty || get().saving) {
+        get().pushToast('error', '请先保存当前工程，再将历史参数带入快速创作。')
+        return false
+      }
+    }
+    if (leavingProject) {
+      projectEditVersion += 1
+    }
     syncStudioUrl(
       {
         viewMode: 'home',
@@ -201,8 +265,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({
       quickPrefill: { ...prefill, nonce: Date.now() },
       viewMode: 'home',
-      homeSection: 'quick'
+      homeSection: 'quick',
+      ...(leavingProject
+        ? {
+            activeProject: null,
+            activeShotId: null,
+            undoStack: [],
+            redoStack: [],
+            dirty: false,
+            pendingMentionInsert: null
+          }
+        : {})
     })
+    return true
   },
 
   clearQuickPrefill: () => set({ quickPrefill: null }),
@@ -226,7 +301,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeShotId: null,
       undoStack: [],
       redoStack: [],
-      dirty: false
+      dirty: false,
+      pendingMentionInsert: null
     })
   },
 
@@ -257,7 +333,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           viewMode: 'project',
           undoStack: [],
           redoStack: [],
-          dirty: false
+          dirty: false,
+          pendingMentionInsert: null
         })
       } catch {
         syncStudioUrl({ viewMode: 'home', homeSection: 'projects' }, 'replace')
@@ -266,7 +343,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           homeSection: 'projects',
           activeProject: null,
           activeShotId: null,
-          dirty: false
+          dirty: false,
+          pendingMentionInsert: null
         })
         get().pushToast('info', '该项目已不存在，已返回项目列表')
       }
@@ -285,7 +363,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         activeShotId: null,
         undoStack: [],
         redoStack: [],
-        dirty: false
+        dirty: false,
+        pendingMentionInsert: null
       })
       return
     }
@@ -298,7 +377,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   bootstrap: async () => {
     if (get().initializing) return
-    set({ initializing: true })
+    set({ initializing: true, bootstrapError: null })
     try {
       const boot = await telaApi.getBootstrapInfo()
       configureMediaServer(boot.mediaBaseUrl, boot.mediaToken)
@@ -308,6 +387,52 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         doctor: boot.doctor,
         engine: boot.engine
       })
+
+      await initQueue(boot.paths.rootDir, {
+        notice: get().pushToast,
+        finished: (row, saved) => {
+          // Never replace an active editor with the snapshot of a finished render.
+          if (saved && row.shotId && get().activeProject?.id === saved.id) {
+            const result = saved.shots.find(x => x.id === row.shotId)
+            if (result) set(state => {
+              const p = state.activeProject
+              if (!p || p.id !== saved.id) return {}
+              return { activeProject: { ...p, shots: p.shots.map(shot => {
+                if (shot.id !== result.id) return shot
+                const added = result.takes.filter(t => !shot.takes.some(x => x.id === t.id))
+                if (!added.length) return shot
+                const keepTrim = (state.dirty || state.saving) && !!shot.activeTakeId
+                return { ...shot, takes: [...added, ...shot.takes],
+                  activeTakeId: keepTrim ? shot.activeTakeId : result.activeTakeId,
+                  trimStartSec: keepTrim ? shot.trimStartSec : result.trimStartSec,
+                  trimEndSec: keepTrim ? shot.trimEndSec : result.trimEndSec }
+              }) } }
+            })
+          }
+          if (row.projectId) void get().refreshProjects().catch(() => {})
+          if (row.kind === 'refmod') void get().refreshModels()
+          void get().refreshHistoryCount()
+          void get().refreshEngineStatus().catch(() => {})
+        }
+      })
+
+      const queue = useQueue.getState()
+      const currentState = get()
+      if (!listenersBound && !currentState.initialized && INITIAL_ROUTE.viewMode === 'home' &&
+          !currentState.activeProject && !currentState.dirty && !currentState.saving &&
+          boot.engine?.gpuBusy === false && boot.engine.activeJobs === 0 &&
+          !Object.keys(currentState.liveJobs).length && !queue.problem &&
+          !queue.rows.some(r => pending(r) || r.phase === 'unknown')) {
+        const delay = setTimeout(() => set({ resumingChenYu: true }), 650)
+        try {
+          if (await resumeChenYu()) { reloadStudio(); return }
+        } catch (error) {
+          get().pushToast('info', '已留在本地。晨羽自动重连未完成。' + String(error))
+        } finally {
+          clearTimeout(delay)
+          set({ resumingChenYu: false })
+        }
+      }
 
       if (!listenersBound) {
         listenersBound = true
@@ -324,7 +449,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             liveJobs: { ...s.liveJobs, [ev.shotId]: ev }
           }))
           if (ev.status === 'completed') {
-            if (!isTauriRuntime() || get().mvBatchProjectId === ev.projectId) {
+            if (!isTauriRuntime() && !current(useQueue.getState())) {
               void get().refreshProjects()
               const cur = get().activeProject
               if (cur && ev.projectId === cur.id && !get().dirty) {
@@ -386,10 +511,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           set((s) => ({ historyRevision: s.historyRevision + 1 }))
           void get().refreshHistoryCount()
         })
+      } else {
+        reconnectSseIfNeeded()
       }
 
       const initialRoute = parseStudioRoute()
-      const [projects, packs, refmodInfos, historyPage, runtimeState, restoredProject] =
+      const [projects, packs, refmodInfos, historyPage, runtimeState, loadedProject] =
         await Promise.all([
           telaApi.listProjects().catch(() => []),
           telaApi.listModelPacks().catch(() => []),
@@ -401,6 +528,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             : Promise.resolve(null)
         ])
       const refmods = refmodInfos.map((i) => i.name)
+      // Re-authentication may follow a rejected save. Don't replace the open draft with an older copy.
+      const currentEditor = get()
+      const restoredProject = initialRoute.viewMode === 'project' &&
+        currentEditor.activeProject?.id === initialRoute.projectId &&
+        (currentEditor.dirty || currentEditor.saving) ? currentEditor.activeProject : loadedProject
 
       if (initialRoute.viewMode === 'project' && restoredProject) {
         const restoredShotId =
@@ -466,16 +598,19 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         void get().startEngine()
       }
     } catch (err) {
-      set({ initializing: false, initialized: true })
-      get().pushToast('error', `初始化失败：${String(err)}`)
+      const msg = String(err).replace(/^Error:\s*/, '')
+      set({ initializing: false, bootstrapError: msg || '服务初始化失败' })
+      get().pushToast('error', `初始化失败：${msg}`)
     }
   },
 
-  refreshDoctor: async () => {
+  refreshDoctor: async (strict = false) => {
+    const root = get().config?.comfyuiModelsDir
     try {
       const doctor = await telaApi.runDoctor()
-      set({ doctor })
+      if (root === get().config?.comfyuiModelsDir) set({ doctor })
     } catch (err) {
+      if (strict) throw err
       get().pushToast('error', `环境体检失败：${String(err)}`)
     }
   },
@@ -489,15 +624,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  refreshModels: async () => {
+  refreshModels: async (strict = false) => {
+    const root = get().config?.comfyuiModelsDir
     try {
       const [modelPacks, refmodInfos] = await Promise.all([
         telaApi.listModelPacks(),
         telaApi.listRefmodInfos()
       ])
-      set({ modelPacks, refmodInfos, refmods: refmodInfos.map((i) => i.name) })
-    } catch {
-      // ignore
+      if (root === get().config?.comfyuiModelsDir) set({ modelPacks, refmodInfos, refmods: refmodInfos.map((i) => i.name) })
+    } catch (err) {
+      if (strict) throw err
     }
   },
 
@@ -515,7 +651,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const next: AppConfig = { ...cur, ...patch }
     const saved = await telaApi.saveConfig(next)
     set({ config: saved })
-    await Promise.all([get().refreshDoctor(), get().refreshModels()])
+    const rescan = patch.comfyuiModelsDir !== undefined
+    await Promise.all([get().refreshDoctor(rescan), get().refreshModels(rescan)])
     if (options?.skipEngineRestart) return
     const doc = get().doctor
     const eng = get().engine
@@ -590,7 +727,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
-        dirty: false
+        dirty: false,
+        pendingMentionInsert: null
       })
     } catch (err) {
       get().pushToast('error', `打开项目失败：${String(err)}`)
@@ -617,11 +755,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
-        dirty: false
+        dirty: false,
+        pendingMentionInsert: null
       })
       get().pushToast('success', `已新建项目「${proj.title}」`)
+      return true
     } catch (err) {
       get().pushToast('error', `新建项目失败：${String(err)}`)
+      return false
     }
   },
 
@@ -643,8 +784,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             : s.activeProject
       }))
       get().pushToast('success', `已重命名为「${summary.title}」`)
+      return true
     } catch (err) {
       get().pushToast('error', String(err))
+      return false
     }
   },
 
@@ -660,6 +803,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   deleteProject: async (projectId) => {
+    if (useQueue.getState().rows.some(r => r.projectId === projectId && pending(r))) {
+      get().pushToast('error', '项目还有运行或等待中的任务，请先在「任务队列」处理。')
+      return
+    }
     try {
       await telaApi.deleteProject(projectId)
       const projects = await telaApi.listProjects()
@@ -674,7 +821,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         viewMode: wasActive ? 'home' : s.viewMode,
         undoStack: wasActive ? [] : s.undoStack,
         redoStack: wasActive ? [] : s.redoStack,
-        dirty: wasActive ? false : s.dirty
+        dirty: wasActive ? false : s.dirty,
+        pendingMentionInsert: wasActive ? null : s.pendingMentionInsert
       }))
       get().pushToast('info', '项目与关联素材已删除')
     } catch (err) {
@@ -683,13 +831,15 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   importProjectPackAndOpen: async () => {
-    const zip = await telaApi.pickPackZipToImport()
-    if (!zip) return
     try {
+      const zip = await telaApi.pickPackZipToImport()
+      if (!zip) return
       await get().flushSave()
       const imported = await telaApi.importProjectPack(zip)
       const projects = await telaApi.listProjects()
       const firstShot = imported.shots[0]?.id ?? null
+      lastUndoPushAt = 0
+      projectEditVersion += 1
       syncStudioUrl(
         { viewMode: 'project', projectId: imported.id, shotId: firstShot },
         'push',
@@ -702,7 +852,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
-        dirty: false
+        dirty: false,
+        pendingMentionInsert: null
       })
       get().pushToast('success', `已导入并进入项目「${imported.title}」`)
     } catch (err) {
@@ -716,6 +867,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const proj = await telaApi.promoteQuickToProject(itemId)
       const projects = await telaApi.listProjects()
       const firstShot = proj.shots[0]?.id ?? null
+      lastUndoPushAt = 0
+      projectEditVersion += 1
       syncStudioUrl(
         { viewMode: 'project', projectId: proj.id, shotId: firstShot },
         'push',
@@ -728,7 +881,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         viewMode: 'project',
         undoStack: [],
         redoStack: [],
-        dirty: false
+        dirty: false,
+        pendingMentionInsert: null
       })
       get().pushToast('success', `已转入导演工作台「${proj.title}」`)
     } catch (err) {
@@ -802,6 +956,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const cur = get().activeProject
     if (!cur) return
     const next = updater(cur)
+    if (removesQueuedShot(cur, next)) {
+      get().pushToast('error', '分镜还有未完成任务，请先在「任务队列」处理。')
+      return
+    }
     const ensuredShots = next.shots.length > 0 ? next.shots : [createEmptyShot(1, 'r2v', '')]
     const finalProj: DirectorProject = { ...next, shots: ensuredShots }
     const activeShotExists = ensuredShots.some((s) => s.id === get().activeShotId)
@@ -837,6 +995,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const stack = get().undoStack
     if (!cur || stack.length === 0) return
     const prev = stack[stack.length - 1]
+    if (removesQueuedShot(cur, prev)) {
+      get().pushToast('error', '分镜还有未完成任务，请先在「任务队列」处理。')
+      return
+    }
     const activeShotExists = prev.shots.some((s) => s.id === get().activeShotId)
     lastUndoPushAt = 0
     projectEditVersion += 1
@@ -856,6 +1018,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const stack = get().redoStack
     if (!cur || stack.length === 0) return
     const next = stack[stack.length - 1]
+    if (removesQueuedShot(cur, next)) {
+      get().pushToast('error', '分镜还有未完成任务，请先在「任务队列」处理。')
+      return
+    }
     const activeShotExists = next.shots.some((s) => s.id === get().activeShotId)
     lastUndoPushAt = 0
     projectEditVersion += 1
@@ -933,143 +1099,61 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ pendingMentionInsert: { tag, nonce: Date.now() } })
   },
 
-  runShot: async (shotId) => {
-    const proj = get().activeProject
-    if (!proj) return
-    await get().flushSave()
-    try {
-      const updated = await telaApi.runDirectorShot(proj.id, shotId)
-      const projects = await telaApi.listProjects()
-      set({
-        activeProject: get().activeProject?.id === updated.id ? updated : get().activeProject,
-        projects,
-        dirty: false
-      })
-      await get().refreshEngineStatus()
-      get().pushToast('success', '分镜渲染完成')
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) {
-        get().pushToast('error', msg)
-      }
-    }
+  clearPendingMentionInsert: () => {
+    set({ pendingMentionInsert: null })
   },
 
+  runShot: async (shotId) => get().runBatch([shotId]),
+
   runBatch: async (shotIds) => {
-    const proj = get().activeProject
-    if (!proj || shotIds.length === 0 || get().mvBatchProjectId) return
+    const p = get().activeProject
+    if (!p || !shotIds.length) return
     await get().flushSave()
-    if (proj.syncToAudio) {
-      if (get().dirty || get().activeProject?.id !== proj.id) return
-      set({ mvBatchProjectId: proj.id })
-      try {
-        const saved = await telaApi.runDirectorBatch(proj.id, shotIds)
-        const remaining = saved.shots.filter((s) => !s.takes.length).length
-        get().pushToast(remaining ? 'info' : 'success', remaining
-          ? 'MV 还有 ' + remaining + ' 镜未生成，可在批量生成菜单里选择「仅生成未出片」'
-          : 'MV 画面已就绪，可在导演台合并导出并保留原始音轨')
-      } catch (err) {
-        if (!String(err).includes('已取消')) get().pushToast('error', String(err))
-      } finally {
-        // Each completed take is already saved, including on cancellation or partial failure.
-        const fresh = await telaApi.getProject(proj.id).catch(() => null)
-        if (fresh && get().activeProject?.id === proj.id && !get().dirty) set({ activeProject: fresh })
-        set({ mvBatchProjectId: null })
-        void get().refreshProjects()
-        void get().refreshEngineStatus()
-      }
+    if (get().activeProject?.id !== p.id || get().dirty || get().saving) {
+      get().pushToast('error', '工程还有未保存的修改，请保存后再提交。')
       return
     }
     try {
-      const updated = await telaApi.runDirectorBatch(proj.id, shotIds)
-      const projects = await telaApi.listProjects()
-      set({
-        activeProject: get().activeProject?.id === updated.id ? updated : get().activeProject,
-        projects,
-        dirty: false
-      })
-      await get().refreshEngineStatus()
-      get().pushToast('success', `批量渲染流程已结束`)
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) {
-        get().pushToast('error', msg)
-      }
-    }
+      enqueue([...new Set(shotIds)].map(shotId => {
+        const snapshot = shotSnapshot(p, shotId)
+        const shot = snapshot.shots[0]
+        if (shot.facefix) {
+          const blocker = faceFixBlocker(shot, snapshot)
+          if (blocker) throw new Error('「' + (shot.title || '分镜') + '」人脸精修未就绪。' + blocker)
+        }
+        return { title: shot.title || '分镜视频', detail: shot.durationSec + ' 秒 · ' + shot.prompt,
+          projectId: p.id, projectName: p.title, shotId,
+          work: { kind: 'shot', snapshot } }
+      }))
+    } catch (e) { get().pushToast('error', String(e)) }
   },
 
   cancelRender: async () => {
-    try {
-      await telaApi.cancelRenderJobs()
-      set({ liveJobs: {} })
-      get().pushToast('info', '已停止当前生成任务')
-    } catch (err) {
-      get().pushToast('error', String(err))
+    const row = current(useQueue.getState())
+    if (row) {
+      if (liveFor(row, get().liveJobs)) await stopCurrent(row.id)
+      return
     }
+    try { await telaApi.cancelRenderJobs() }
+    catch (err) { get().pushToast('error', String(err)) }
   },
 
-  upscaleTake: async (shotId, takeId, upscaler = 'relayvsr') => {
-    const proj = get().activeProject
-    if (!proj) return
-    await get().flushSave()
-    try {
-      const updated = await telaApi.upscaleShotTake(proj.id, shotId, takeId, upscaler)
-      const projects = await telaApi.listProjects()
-      set({
-        activeProject: get().activeProject?.id === updated.id ? updated : get().activeProject,
-        projects,
-        dirty: false
-      })
-      await get().refreshEngineStatus()
-      get().pushToast('success', upscaler === 'relayvsr-x4' ? '4x 超清放大完成' : '2x 超清放大完成')
-    } catch (err) {
-      const msg = String(err)
-      if (!msg.includes('已取消')) {
-        get().pushToast('error', msg)
-      }
-    }
-  },
+  upscaleTake: async (shotId, takeId, upscaler = 'relayvsr') =>
+    get().upscaleBatch([{ shotId, takeId }], upscaler),
 
   upscaleBatch: async (items, upscaler = 'relayvsr') => {
-    const proj = get().activeProject
-    if (!proj || items.length === 0) return
+    const p = get().activeProject
+    if (!p || !items.length) return
     await get().flushSave()
-    let completed = 0
-    for (const item of items) {
-      const latestProj = get().activeProject
-      if (!latestProj || latestProj.id !== proj.id) break
-      try {
-        const updated = await telaApi.upscaleShotTake(
-          proj.id,
-          item.shotId,
-          item.takeId,
-          upscaler
-        )
-        completed += 1
-        set({
-          activeProject: get().activeProject?.id === updated.id ? updated : get().activeProject,
-          dirty: false
-        })
-      } catch (err) {
-        const msg = String(err)
-        if (msg.includes('已取消')) {
-          break
-        }
-        get().pushToast('error', `批量超清中断：${msg}`)
-        break
-      }
+    if (get().activeProject?.id !== p.id || get().dirty || get().saving) {
+      get().pushToast('error', '请先保存工程后再提交放大任务。')
+      return
     }
-    try {
-      const projects = await telaApi.listProjects()
-      set({ projects })
-      await get().refreshEngineStatus()
-    } catch {
-      // ignore
-    }
-    if (completed > 0) {
-      const tag = upscaler === 'relayvsr-x4' ? '4x' : '2x'
-      get().pushToast('success', `批量 ${tag} 超清已完成 ${completed}/${items.length} 个分镜`)
-    }
+    enqueue(items.map(({ shotId, takeId }) => ({
+      projectId: p.id, projectName: p.title, shotId,
+      title: p.shots.find(x => x.id === shotId)?.title || '分镜放大',
+      detail: upscaler, work: { kind: 'take', takeId, engine: upscaler }
+    })))
   },
 
   clearJobError: (shotId) => {
@@ -1081,23 +1165,111 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   downloadPack: async (packId) => {
+    const pack = get().modelPacks.find((p) => p.id === packId)
+    set((s) => ({
+      downloads: {
+        ...s.downloads,
+        [packId]: {
+          packId,
+          fileId: '',
+          fileLabel: pack?.title || packId,
+          fileIndex: 1,
+          totalFiles: Math.max(1, pack?.files.filter((f) => !f.installed).length || 1),
+          downloadedBytes: 0,
+          totalBytes: 0,
+          speedBps: 0,
+          status: 'downloading',
+          message: '正在连接下载源…'
+        }
+      }
+    }))
     try {
       await telaApi.downloadModelPack(packId)
     } catch (err) {
-      get().pushToast('error', String(err))
+      const msg = String(err).replace(/^Error:\s*/, '')
+      set((s) => ({
+        downloads: {
+          ...s.downloads,
+          [packId]: {
+            ...(s.downloads[packId] || {
+              packId,
+              fileId: '',
+              fileLabel: pack?.title || packId,
+              fileIndex: 1,
+              totalFiles: 1,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              speedBps: 0
+            }),
+            status: 'failed',
+            message: msg || '下载失败'
+          }
+        }
+      }))
+      get().pushToast('error', msg)
     }
   },
 
   downloadPackFile: async (packId, fileId) => {
+    const pack = get().modelPacks.find((p) => p.id === packId)
+    const file = pack?.files.find((f) => f.id === fileId)
+    set((s) => ({
+      downloads: {
+        ...s.downloads,
+        [packId]: {
+          packId,
+          fileId,
+          fileLabel: file?.label || fileId,
+          fileIndex: 1,
+          totalFiles: 1,
+          downloadedBytes: 0,
+          totalBytes: file?.bytes || 0,
+          speedBps: 0,
+          status: 'downloading',
+          message: `正在连接下载 ${file?.label || ''}…`
+        }
+      }
+    }))
     try {
       await telaApi.downloadModelFile(packId, fileId)
     } catch (err) {
-      get().pushToast('error', String(err))
+      const msg = String(err).replace(/^Error:\s*/, '')
+      set((s) => ({
+        downloads: {
+          ...s.downloads,
+          [packId]: {
+            ...(s.downloads[packId] || {
+              packId,
+              fileId,
+              fileLabel: file?.label || fileId,
+              fileIndex: 1,
+              totalFiles: 1,
+              downloadedBytes: 0,
+              totalBytes: file?.bytes || 0,
+              speedBps: 0
+            }),
+            status: 'failed',
+            message: msg || '下载失败'
+          }
+        }
+      }))
+      get().pushToast('error', msg)
     }
   },
 
   cancelDownload: async (packId) => {
-    await telaApi.cancelModelDownload(packId)
-    get().pushToast('info', '已取消下载任务')
+    try {
+      await telaApi.cancelModelDownload(packId)
+      set((s) => {
+        const next = { ...s.downloads }
+        if (next[packId]) {
+          next[packId] = { ...next[packId], status: 'cancelled', message: '已暂停下载' }
+        }
+        return { downloads: next }
+      })
+      get().pushToast('info', '已取消下载任务')
+    } catch (err) {
+      get().pushToast('error', `取消下载失败：${String(err)}`)
+    }
   }
 }))
