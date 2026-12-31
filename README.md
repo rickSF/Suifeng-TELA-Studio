@@ -2,6 +2,10 @@
 
 从一段创意、一首歌或一张主体图开始，在导演台里编排分镜、逐镜生成和导出成片。
 
+[看视频教程 · B 站 Ai_随风](https://space.bilibili.com/3546731499228115)
+
+如果 TELA Studio 帮你做出了喜欢的作品，欢迎点一下右上角的 ⭐ **Star**，支持随风继续更新！
+
 **当前状态**　随风二次开发版（修改说明见 [NOTICE](NOTICE)）。Windows V11 正在本机验收，双端联合发布尚未进行。旧试制包不代表当前代码。Linux Web 构建入口已保留，仙宫云自动连接与实例管理仍在规划中。
 
 [开发指南](docs/DEVELOPMENT.md) · [更新记录](CHANGELOG.md) · [来源与授权](THIRD_PARTY.md) · [上游原始说明](docs/UPSTREAM.md)
